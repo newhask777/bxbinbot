@@ -23,9 +23,10 @@ macd_fast, macd_slow, macd_signal = 12, 26, 9
 st_lookback, st_multiplier = 10, 3
 stop_loss_pct = -40.0
 
-position = None       # 'LONG', 'SHORT' или None
-position_id = None    # ID активной позиции
-available_amt = 0.0   # доступный для закрытия объём
+position = None
+position_id = None
+available_amt = 0.0
+api_pos_side = None
 status = None
 
 # ---------- Кэш и лимиты ----------
@@ -42,7 +43,7 @@ last_telegram_ts = 0.0
 last_signal_alert_ts = 0.0
 SIGNAL_ALERT_COOLDOWN = 300
 
-DEBUG = False   # True — логировать сырой ответ query_position_data
+DEBUG = False  # True — выводить сырой ответ query_position_data
 
 
 # ---------- Вспомогательные функции ----------
@@ -81,19 +82,27 @@ def safe_float(val, default=0.0):
         return default
 
 
+def pick(d, *keys, default=0.0):
+    """Возвращает первое найденное значение из d по одному из ключей (camel/snake)."""
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return default
+
+
 def _find_order_info(data):
     if isinstance(data, dict):
         if "orderId" in data:
             return data.get("orderId"), data.get("executedQty")
         for v in data.values():
-            oid, qty = _find_order_info(v)
+            oid, qty_ = _find_order_info(v)
             if oid:
-                return oid, qty
+                return oid, qty_
     elif isinstance(data, list):
         for item in data:
-            oid, qty = _find_order_info(item)
+            oid, qty_ = _find_order_info(item)
             if oid:
-                return oid, qty
+                return oid, qty_
     return None, None
 
 
@@ -224,7 +233,7 @@ def get_positions_list(client):
     resp = client.swap.query_position_data(symbol=symbol)
     data = unwrap_data(resp)
     if DEBUG:
-        print(f"[DEBUG] query_position_data response: {data}")
+        print(f"[DEBUG] query_position_data: {data}")
     if data is None:
         return []
     if isinstance(data, dict):
@@ -236,39 +245,73 @@ def get_positions_list(client):
 
 def get_current_position(client):
     """
-    Возвращает (side, position_id, available_amt).
-    Активной считается позиция, у которой positionAmt != 0 и availableAmt > 0.
+    Возвращает (side, position_id, available_amt, api_pos_side).
     """
     try:
         for pos in get_positions_list(client):
             p = to_dict(pos)
-            amt = safe_float(p.get("positionAmt", 0))
-            avail = safe_float(p.get("availableAmt", 0))
-            pid = str(p.get("positionId", "")) or None
+            amt = safe_float(pick(p, "positionAmt", "position_amt", default=0))
+            avail = safe_float(pick(p, "availableAmt", "available_amt", default=abs(amt)))
+            pid = str(pick(p, "positionId", "position_id", default="")) or None
+            p_side = str(pick(p, "positionSide", "position_side", default="")).upper()
 
-            if amt > 0 and avail > 0:
-                return "LONG", pid, avail
-            elif amt < 0 and avail > 0:
-                return "SHORT", pid, avail
-            # Если amt != 0, но avail == 0 — позиция «фантомная», игнорируем
-        return None, None, 0.0
+            if abs(amt) <= 0:
+                continue
+            if ("availableAmt" in p or "available_amt" in p) and avail <= 0:
+                continue  # фантомная/уже закрытая позиция
+
+            if p_side == "LONG":
+                return "LONG", pid, avail, "LONG"
+            elif p_side == "SHORT":
+                return "SHORT", pid, avail, "SHORT"
+            elif p_side == "BOTH":
+                return ("LONG" if amt > 0 else "SHORT"), pid, avail, "BOTH"
+            else:
+                return ("LONG" if amt > 0 else "SHORT"), pid, avail, "BOTH"
+        return None, None, 0.0, None
     except Exception as e:
         print(f"Position check error: {e}")
-        return None, None, 0.0
+        return None, None, 0.0, None
+
+
+def sync_position(client):
+    global position, position_id, available_amt, api_pos_side
+    position, position_id, available_amt, api_pos_side = get_current_position(client)
 
 
 def get_unrealized_pnl_percentage(client):
+    """
+    Возвращает PnL в масштабе *1000, совместимом с оригинальной стратегией.
+    Использует unrealizedProfit / (|positionAmt| * avgPrice) * 1000.
+    Fallback: initialMargin * leverage как номинал.
+    """
     try:
         for pos in get_positions_list(client):
             p = to_dict(pos)
-            amt = safe_float(p.get("positionAmt", 0))
-            if amt == 0:
+            amt = safe_float(pick(p, "positionAmt", "position_amt", default=0))
+            if abs(amt) <= 0:
                 continue
-            unrealized = safe_float(p.get("unrealizedProfit", p.get("unrealisedProfit", 0)))
-            mark_price = safe_float(p.get("markPrice", 0))
-            notional = abs(amt) * mark_price
+
+            avail = safe_float(pick(p, "availableAmt", "available_amt", default=abs(amt)))
+            if ("availableAmt" in p or "available_amt" in p) and avail <= 0:
+                continue
+
+            unrealized = safe_float(
+                pick(p, "unrealizedProfit", "unrealized_profit", "unrealisedProfit", default=0)
+            )
+            entry_price = safe_float(pick(p, "avgPrice", "avg_price", "entryPrice", default=0))
+            notional = abs(amt) * entry_price
+
+            if notional <= 0:
+                # Fallback: initialMargin * leverage
+                init_margin = safe_float(pick(p, "initialMargin", "initial_margin", default=0))
+                leverage = safe_float(pick(p, "leverage", default=1))
+                notional = init_margin * leverage
+
             if notional > 0:
-                return (unrealized / notional) * 1000
+                pnl_scaled = (unrealized / notional) * 1000
+                return pnl_scaled
+
         return 0.0
     except Exception as e:
         print(f"PnL error: {e}")
@@ -283,10 +326,10 @@ def _try_place_order(client, payload):
     except Exception as e:
         initial = getattr(e, "initial_data", None)
         if initial is not None:
-            oid, qty = _find_order_info(initial)
+            oid, qty_ = _find_order_info(initial)
             if oid:
                 print(f"✅ Order placed (parsing error ignored). "
-                      f"orderId={oid}, executedQty={qty}")
+                      f"orderId={oid}, executedQty={qty_}")
                 return initial
         print(f"⚠️ Order exception with initial_data={initial}")
         raise
@@ -296,30 +339,34 @@ def _place_order(client, side, order_type="MARKET", quantity=None,
                  position_side=None, reduce_only=False):
     quantity = qty if quantity is None else quantity
     pos_side = (position_side or "BOTH").upper()
+
+    if pos_side in ("LONG", "SHORT"):
+        reduce_only = False  # В Hedge Mode reduceOnly запрещён
+
     payload = _make_order_payload(side, order_type, quantity, pos_side, reduce_only=reduce_only)
-    return _try_place_order(client, payload)
 
-
-def _close_by_position_id(client, pid):
-    """Закрывает позицию по её ID. Возвращает True при успехе."""
-    if not pid:
-        print("Close: position_id is None, cannot close by ID.")
-        return False
     try:
-        client.swap.close_position_by_id(pid)
-        print(f"{datetime.now()} - Closed position by id={pid}")
-        return True
+        return _try_place_order(client, payload)
     except Exception as e:
         err = str(e)
-        if "101205" in err:
-            print(f"Close by id: position already closed ({err})")
-            return True  # считаем, что закрыто
-        print(f"Close by id error: {err}")
-        return False
+        if "ReduceOnly" in err and reduce_only:
+            print(f"Order failed ({err}). Removing reduceOnly...")
+            payload2 = _make_order_payload(side, order_type, quantity, pos_side, reduce_only=False)
+            return _try_place_order(client, payload2)
+        if ("positionSide" in err or "109400" in err) and pos_side == "BOTH":
+            hedge_side = "LONG" if side.upper() == "BUY" else "SHORT"
+            print(f"Order failed ({err}). Retrying with positionSide={hedge_side}...")
+            payload3 = _make_order_payload(side, order_type, quantity, hedge_side, reduce_only=False)
+            return _try_place_order(client, payload3)
+        if ("positionSide" in err or "109400" in err) and pos_side in ("LONG", "SHORT"):
+            print(f"Order failed ({err}). Retrying with positionSide=BOTH...")
+            payload4 = _make_order_payload(side, order_type, quantity, "BOTH",
+                                           reduce_only=True if reduce_only else False)
+            return _try_place_order(client, payload4)
+        raise
 
 
-def execute_trade(client, signal, hedge_mode):
-    global position, position_id, available_amt
+def execute_trade(client, signal):
     try:
         side = "BUY" if signal == "BUY" else "SELL"
         pos_side = "LONG" if signal == "BUY" else "SHORT"
@@ -331,80 +378,101 @@ def execute_trade(client, signal, hedge_mode):
             position_side=pos_side,
             reduce_only=False
         )
-        # Синхронизация после открытия
-        position, position_id, available_amt = get_current_position(client)
-        print(f"{datetime.now()} - {signal} {qty}")
+        time.sleep(0.5)
+        sync_position(client)
+        print(f"{datetime.now()} - {signal} {qty} | now pos={position}")
     except Exception as e:
         print(f"Trade error: {e}")
-        position, position_id, available_amt = get_current_position(client)
+        time.sleep(0.5)
+        sync_position(client)
 
 
-def close_position(client, signal, hedge_mode):
-    global position, position_id, available_amt
+def close_position(client, signal):
+    global position, available_amt, api_pos_side
     try:
         if signal == "BUY" and position == "SHORT":
             side = "BUY"
+            pos_side_to_use = api_pos_side or "SHORT"
         elif signal == "SELL" and position == "LONG":
             side = "SELL"
+            pos_side_to_use = api_pos_side or "LONG"
         else:
-            position, position_id, available_amt = get_current_position(client)
+            sync_position(client)
             return
 
-        success = _close_by_position_id(client, position_id)
-        if not success:
-            # fallback: попробовать обычный ордер
-            reduce = not hedge_mode
-            _place_order(
-                client,
-                side=side,
-                order_type="MARKET",
-                quantity=available_amt or qty,
-                position_side=position,
-                reduce_only=reduce
-            )
-            print(f"{datetime.now()} - CLOSE (fallback) {position}")
+        qty_close = available_amt if available_amt > 0 else qty
+        reduce = (pos_side_to_use == "BOTH")
+
+        _place_order(
+            client,
+            side=side,
+            order_type="MARKET",
+            quantity=qty_close,
+            position_side=pos_side_to_use,
+            reduce_only=reduce
+        )
+        print(f"{datetime.now()} - CLOSE {position} qty={qty_close} (posSide={pos_side_to_use})")
     except Exception as e:
-        print(f"Close error: {e}")
+        err = str(e)
+        if "101205" in err:
+            print("Close skipped (no position to close).")
+        else:
+            print(f"Close error: {err}")
     finally:
-        position, position_id, available_amt = get_current_position(client)
+        time.sleep(0.5)
+        sync_position(client)
 
 
-def take_profit(client, qty_tp, hedge_mode):
-    global position, position_id, available_amt
+def take_profit(client, qty_tp):
+    global position, api_pos_side
     try:
         if position not in ("LONG", "SHORT"):
             return
         side = "SELL" if position == "LONG" else "BUY"
-        # Для частичного закрытия используем ордер
-        reduce = not hedge_mode
+        pos_side_to_use = api_pos_side or position
+        reduce = (pos_side_to_use == "BOTH")
+
         _place_order(
             client,
             side=side,
             order_type="MARKET",
             quantity=qty_tp,
-            position_side=position,
+            position_side=pos_side_to_use,
             reduce_only=reduce
         )
-        print(f"{datetime.now()} - TAKE PROFIT {qty_tp}")
+        print(f"{datetime.now()} - TAKE PROFIT {qty_tp} (posSide={pos_side_to_use})")
     except Exception as e:
         print(f"Take profit error: {e}")
     finally:
-        position, position_id, available_amt = get_current_position(client)
+        time.sleep(0.5)
+        sync_position(client)
 
 
-def stop_loss(client, hedge_mode):
-    global position, position_id, available_amt, status
+def stop_loss(client):
+    global status
     try:
         if position not in ("LONG", "SHORT"):
             return
         side = "SELL" if position == "LONG" else "BUY"
-        _close_by_position_id(client, position_id)
+        pos_side_to_use = api_pos_side or position
+        reduce = (pos_side_to_use == "BOTH")
+        qty_close = available_amt if available_amt > 0 else qty
+
+        _place_order(
+            client,
+            side=side,
+            order_type="MARKET",
+            quantity=qty_close,
+            position_side=pos_side_to_use,
+            reduce_only=reduce
+        )
         status = None
-        print(f"{datetime.now()} - STOP LOSS")
+        print(f"{datetime.now()} - STOP LOSS qty={qty_close} (posSide={pos_side_to_use})")
     except Exception as e:
         print(f"Stop loss error: {e}")
     finally:
-        position, position_id, available_amt = get_current_position(client)
+        time.sleep(0.5)
+        sync_position(client)
 
 
 # ---------- EMA (1H) ----------
@@ -496,10 +564,10 @@ def get_supertrend_direction(df):
 
 # ---------- Основной цикл ----------
 def main_loop(client):
-    global position, position_id, available_amt, status
+    global position, status
 
-    position, position_id, available_amt = get_current_position(client)
-    print(f"Initial position: {position} (id={position_id}, available={available_amt})")
+    sync_position(client)
+    print(f"Initial position: {position} (id={position_id}, avail={available_amt}, posSide={api_pos_side})")
 
     cached_1h = None
     cached_4h = None
@@ -549,13 +617,12 @@ def main_loop(client):
             ema_trend_up = df_1h["ema_fast"].iloc[-2] > df_1h["ema_slow"].iloc[-2]
             ema_trend_down = df_1h["ema_fast"].iloc[-2] < df_1h["ema_slow"].iloc[-2]
 
-            # Синхронизация позиции перед принятием решений
-            position, position_id, available_amt = get_current_position(client)
+            sync_position(client)
             pnl = get_unrealized_pnl_percentage(client) or 0.0
 
             # ====== STOP LOSS ======
             if position in ("LONG", "SHORT") and pnl <= stop_loss_pct:
-                stop_loss(client, hedge_mode=False)
+                stop_loss(client)
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             # ====== LONG ======
@@ -564,21 +631,22 @@ def main_loop(client):
                   and st_1h == "GREEN"
                   and macd_state == "BULL"):
                 if position is not None:
-                    close_position(client, "SELL", hedge_mode=False)
-                    position, position_id, available_amt = get_current_position(client)
+                    close_position(client, "SELL")
                 if position is None:
-                    execute_trade(client, "BUY", hedge_mode=False)
+                    execute_trade(client, "BUY")
                     status = None
                     send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
+                else:
+                    print("Cannot open LONG: position still exists after close attempt.")
 
             elif position == "LONG" and status is None and pnl >= 4.0:
-                take_profit(client, 0.3, hedge_mode=False)
+                take_profit(client, 0.3)
                 status = "FIRST_TAKE_PROFIT"
             elif position == "LONG" and status == "FIRST_TAKE_PROFIT" and pnl >= 8.0:
-                take_profit(client, 0.1, hedge_mode=False)
+                take_profit(client, 0.1)
                 status = "SECOND_TAKE_PROFIT"
             elif position == "LONG" and status == "SECOND_TAKE_PROFIT" and pnl >= 12.0:
-                take_profit(client, 0.1, hedge_mode=False)
+                take_profit(client, 0.1)
                 status = None
 
             # ====== SHORT ======
@@ -587,24 +655,25 @@ def main_loop(client):
                   and st_1h == "RED"
                   and macd_state == "BEAR"):
                 if position is not None:
-                    close_position(client, "BUY", hedge_mode=False)
-                    position, position_id, available_amt = get_current_position(client)
+                    close_position(client, "BUY")
                 if position is None:
-                    execute_trade(client, "SELL", hedge_mode=False)
+                    execute_trade(client, "SELL")
                     status = None
                     send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
+                else:
+                    print("Cannot open SHORT: position still exists after close attempt.")
 
             elif position == "SHORT" and status is None and pnl >= 4.0:
-                take_profit(client, 0.3, hedge_mode=False)
+                take_profit(client, 0.3)
                 status = "FIRST_TAKE_PROFIT"
             elif position == "SHORT" and status == "FIRST_TAKE_PROFIT" and pnl >= 8.0:
-                take_profit(client, 0.1, hedge_mode=False)
+                take_profit(client, 0.1)
                 status = "SECOND_TAKE_PROFIT"
             elif position == "SHORT" and status == "SECOND_TAKE_PROFIT" and pnl >= 12.0:
-                take_profit(client, 0.1, hedge_mode=False)
+                take_profit(client, 0.1)
                 status = None
 
-            print(f"\n{datetime.now()} | {symbol} | pos={position} | PnL={pnl:.2f}")
+            print(f"\n{datetime.now()} | {symbol} | pos={position} | apiSide={api_pos_side} | PnL={pnl:.2f}")
             print(f"1H EMA{ema_fast}={df_1h['ema_fast'].iloc[-1]:.5f} EMA{ema_slow}={df_1h['ema_slow'].iloc[-1]:.5f} ST={st_1h}")
             print(f"4H MACD={df_4h['MACD'].iloc[-1]:.5f} Signal={df_4h['Signal'].iloc[-1]:.5f} state={macd_state}")
 
