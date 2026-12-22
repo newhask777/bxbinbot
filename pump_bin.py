@@ -24,8 +24,8 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 client = Client(API_KEY, API_SECRET)
 
 # Position settings
-symbol = 'AVAXUSDT'
-qty = 3
+symbol = 'PUMPUSDT'
+qty = 2500
 
 # EMA params (1H)
 ema_fast = 25
@@ -110,14 +110,21 @@ def get_unrealized_pnl_percentage():
 def execute_trade(signal):
     global position
     try:
-        side = "BUY" if signal == 'BUY' else "SELL"
+        if signal == 'BUY':
+            side = "BUY" 
+            position = 'LONG'
+        elif signal == "SELL":
+            side = "SELL"
+            position = "SHORT"
+
         client.futures_create_order(
             symbol=symbol,
             side=side,
             type="MARKET",
             quantity=qty
         )
-        position = 'LONG' if signal == 'BUY' else 'SHORT'
+        
+            
         print(f"{datetime.now()} - {signal} {qty}")
     except Exception as e:
         print(f"Trade error: {str(e)}")
@@ -128,8 +135,10 @@ def close_position(signal):
     try:
         if signal == 'BUY' and position == 'SHORT':
             side = "BUY"
+            position = "SHORT"
         elif signal == 'SELL' and position == 'LONG':
             side = "SELL"
+            position ="LONG"
         else:
             return
         client.futures_create_order(
@@ -385,16 +394,22 @@ def main_loop():
             ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
 
             # Обновляем реальную позицию с биржи (а не полагаемся только на кэш)
-            position = get_current_position()
+            #position = get_current_position()
+            
+            exchange_position = get_current_position()
+            if exchange_position is not None:
+                position = exchange_position
 
             pnl = get_unrealized_pnl_percentage() or 0.0
 
             # ====== STOP LOSS ======
             if position == 'LONG' and pnl <= stop_loss_pct:
                 stop_loss()
+                position = "LONG"
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
             elif position == 'SHORT' and pnl <= stop_loss_pct:
                 stop_loss()
+                position = "SHORT"
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             # ====== LONG ======
@@ -408,13 +423,14 @@ def main_loop():
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'LONG' and status is None and pnl >= 4.0:
-                take_profit(2)
+                take_profit(2000)
                 status = 'FIRST_TAKE_PROFIT'
             elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
-                take_profit(0.7)
+                take_profit(300)
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(0.3)
+                take_profit(200)
+                position = "LONG"
                 status = None
 
             # ====== SHORT ======
@@ -428,13 +444,14 @@ def main_loop():
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'SHORT' and status is None and pnl >= 4.0:
-                take_profit(2)
+                take_profit(200)
                 status = 'FIRST_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
-                take_profit(0.7)
+                take_profit(300)
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(0.3)
+                take_profit(200)
+                position = "SHORT"
                 status = None
 
             # ====== Вывод состояния ======
