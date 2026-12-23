@@ -27,8 +27,8 @@ macd_fast, macd_slow, macd_signal = 12, 26, 9
 st_lookback, st_multiplier = 10, 3
 stop_loss_pct = -40.0
 
-position = None
-status = None
+position = None              # 'LONG' | 'SHORT' | None
+status = None                # None | 'FIRST_TAKE_PROFIT' | 'SECOND_TAKE_PROFIT'
 
 
 # ---------- Подписанный запрос к BingX ----------
@@ -65,21 +65,13 @@ def get_historical_data(interval="1h", limit=200):
         print("Ошибка: данные от BingX не получены")
         return None
 
-    # Диагностика (раскомментируйте при необходимости)
-    # print("RAW LEN:", len(raw) if raw else None)
-    # print("FIRST RAW ITEM:", raw[0] if raw else None)
-
-    # Определяем формат: словарь или список
     first = raw[0]
 
     if isinstance(first, dict):
-        # BingX swap klines возвращает массив объектов: {time, open, high, low, close, volume}
         df = pd.DataFrame(raw)
-        # Переименовываем time -> timestamp, если поле называется time
         if 'time' in df.columns and 'timestamp' not in df.columns:
             df = df.rename(columns={'time': 'timestamp'})
     else:
-        # Массив массивов (spot или другой формат)
         ncols = len(first)
         if ncols >= 8:
             cols = ['timestamp', 'open', 'high', 'low', 'close', 'volume',
@@ -93,14 +85,12 @@ def get_historical_data(interval="1h", limit=200):
             return None
         df = pd.DataFrame(raw, columns=cols)
 
-    # Проверяем наличие обязательных колонок
     required = ['open', 'high', 'low', 'close', 'volume']
     for c in required:
         if c not in df.columns:
             print(f"В ответе нет колонки {c}")
             return None
 
-    # Ищем колонку времени: timestamp или time
     time_col = None
     for candidate in ['timestamp', 'time', 'openTime']:
         if candidate in df.columns:
@@ -110,26 +100,23 @@ def get_historical_data(interval="1h", limit=200):
         print("В ответе нет колонки времени (timestamp/time/openTime)")
         return None
 
-    # Безопасное преобразование времени
     ts = pd.to_numeric(df[time_col], errors='coerce')
     df['timestamp'] = pd.to_datetime(ts, unit='ms', errors='coerce')
 
-    # Безопасное преобразование OHLCV
     for c in required:
         df[c] = pd.to_numeric(df[c], errors='coerce')
 
-    # Удаляем строки с невалидными значениями
     df = df.dropna(subset=['timestamp'] + required)
     df = df.replace([np.inf, -np.inf], np.nan).dropna(
         subset=['timestamp'] + required
     ).reset_index(drop=True)
 
     if len(df) == 0:
-        print("После очистки не осталось валидных свечей. "
-              "Проверьте формат ответа BingX (см. диагностику выше).")
+        print("После очистки не осталось валидных свечей.")
         return None
 
     return df[['timestamp', 'open', 'high', 'low', 'close', 'volume']]
+
 
 def get_historical_data_1h():
     return get_historical_data("1h", 200)
@@ -140,54 +127,119 @@ def get_historical_data_4h():
 
 
 # ---------- Позиции / PnL ----------
-def get_current_position():
+def get_position_info():
+    """
+    Возвращает dict {'side', 'amt', 'pnl_pct', 'entry', 'mark_price', 'raw_side'}
+    для открытой позиции или None, если позиции нет.
+
+    Корректно работает в обоих режимах BingX:
+      - one-way  (positionSide == 'BOTH', знак positionAmt задаёт сторону)
+      - hedge    (positionSide == 'LONG'/'SHORT', positionAmt всегда > 0)
+
+    При ошибке API/парсинга возвращает None (не бросает исключение),
+    чтобы основной цикл не падал.
+    """
     try:
         positions = bingx_request('GET', '/openApi/swap/v2/user/positions', {
             'symbol': symbol
         })
-        if not positions:
-            return None
-        for pos in positions:
-            amt = float(pos.get('positionAmt', 0) or 0)
-            if amt > 0:
-                return 'LONG'
-            elif amt < 0:
-                return 'SHORT'
-        return None
     except Exception as e:
-        print(f"Ошибка проверки позиции: {e}")
+        print(f"[get_position_info] Ошибка запроса позиций: {e}")
         return None
+
+    if not positions:
+        return None
+
+    # BingX может вернуть как список, так и dict с полем 'positions'
+    if isinstance(positions, dict):
+        positions = positions.get('positions') or positions.get('data') or []
+    if not isinstance(positions, list):
+        print(f"[get_position_info] Неожиданный формат ответа: {type(positions)}")
+        return None
+
+    for pos in positions:
+        if not isinstance(pos, dict):
+            continue
+
+        # --- количество ---
+        try:
+            amt = float(pos.get('positionAmt', 0) or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+        if amt == 0:
+            continue
+
+        # --- сторона ---
+        raw_side = (pos.get('positionSide') or '').upper()
+        if raw_side in ('LONG', 'SHORT'):
+            # hedge mode — сторона задана явно
+            side = raw_side
+        else:
+            # one-way mode ('BOTH' / пусто) — сторона по знаку
+            side = 'LONG' if amt > 0 else 'SHORT'
+
+        # --- PnL в процентах ---
+        try:
+            unrealized = float(pos.get('unrealizedProfit', 0) or 0)
+            initial_margin = float(pos.get('initialMargin', 0) or 0)
+            notional = abs(float(pos.get('notional', 0) or 0))
+        except (TypeError, ValueError):
+            unrealized = initial_margin = notional = 0.0
+
+        if initial_margin > 0:
+            pnl_pct = (unrealized / initial_margin) * 100.0
+        elif notional > 0:
+            pnl_pct = (unrealized / notional) * 100.0
+        else:
+            pnl_pct = 0.0
+
+        # --- дополнительные поля (для логов/алертов) ---
+        try:
+            entry = float(pos.get('avgPrice', 0) or 0)
+        except (TypeError, ValueError):
+            entry = 0.0
+        try:
+            mark_price = float(pos.get('markPrice', 0) or 0)
+        except (TypeError, ValueError):
+            mark_price = 0.0
+
+        return {
+            'side': side,
+            'amt': abs(amt),
+            'pnl_pct': pnl_pct,
+            'entry': entry,
+            'mark_price': mark_price,
+            'raw_side': raw_side,
+        }
+
+    return None
+
+
+def get_current_position():
+    info = get_position_info()
+    return info['side'] if info else None
 
 
 def get_unrealized_pnl_percentage():
-    try:
-        positions = bingx_request('GET', '/openApi/swap/v2/user/positions', {
-            'symbol': symbol
-        })
-        if not positions:
-            return 0.0
-        for pos in positions:
-            amt = float(pos.get('positionAmt', 0) or 0)
-            if amt == 0:
-                continue
-            unrealized = float(pos.get('unrealizedProfit', 0) or 0)
-            initial_margin = float(pos.get('initialMargin', 0) or 0)
-            if initial_margin > 0:
-                return (unrealized / initial_margin) * 100
-            notional = abs(float(pos.get('notional', 0) or 0))
-            if notional > 0:
-                return (unrealized / notional) * 100
-        return 0.0
-    except Exception as e:
-        print(f"Ошибка PnL: {e}")
-        return 0.0
+    info = get_position_info()
+    return info['pnl_pct'] if info else 0.0
 
 
 # ---------- Торговля ----------
 def execute_trade(signal):
+    """
+    signal: 'BUY' → открыть LONG, 'SELL' → открыть SHORT.
+    Вызывать только когда на бирже flat (после close_position).
+    """
     global position
-    side = "BUY" if signal == 'BUY' else "SELL"
-    position = 'LONG' if side == "BUY" else "SHORT"
+    if signal == 'BUY':
+        side = "BUY" 
+        position = "LONG"
+    elif signal == "SELL":
+        side = "SELL"
+        position = "SHORT"
+
+        
     bingx_request('POST', '/openApi/swap/v2/trade/order', {
         'symbol': symbol,
         'side': side,
@@ -195,60 +247,76 @@ def execute_trade(signal):
         'type': 'MARKET',
         'quantity': qty
     })
+    
     print(f"{datetime.now()} - {signal} {qty}")
 
 
-def close_position(signal):
+def close_position(side_to_close, amount=None):
+    """
+    side_to_close: 'LONG' или 'SHORT' — что именно закрываем.
+    Отправляет reduceOnly ордер в противоположную сторону.
+    """
     global position
-    side = "BUY" if signal == 'BUY' else "SELL"
+    if side_to_close == 'LONG':
+        order_side = 'SELL'
+        position = 'LONG'
+        status = None
+    elif side_to_close == 'SHORT':
+        order_side = 'BUY'
+        position = 'SHORT'
+        status = None
+    else:
+        return
+    close_qty = amount if amount else qty
     bingx_request('POST', '/openApi/swap/v2/trade/order', {
         'symbol': symbol,
-        'side': side,
+        'side': order_side,
         'positionSide': 'BOTH',
         'type': 'MARKET',
-        'quantity': qty,
+        'quantity': close_qty,
         'reduceOnly': 'true'
     })
-    print(f"{datetime.now()} - ЗАКРЫТИЕ {position} {qty}")
+    position = None
+    print(f"{datetime.now()} - ЗАКРЫТИЕ {side_to_close} {close_qty}")
 
 
 def take_profit(qty_tp):
     global position
-    if position == 'LONG':
-        side = "SELL"
-    elif position == 'SHORT':
-        side = "BUY"
-    else:
+    if position is None:
         return
+    info = get_position_info()
+    if info is None:
+        return
+    actual_qty = min(qty_tp, info['amt'])
+    if actual_qty <= 0:
+        return
+    side = "SELL" if position == 'LONG' else "BUY"
     bingx_request('POST', '/openApi/swap/v2/trade/order', {
         'symbol': symbol,
         'side': side,
         'positionSide': 'BOTH',
         'type': 'MARKET',
-        'quantity': qty_tp,
+        'quantity': actual_qty,
         'reduceOnly': 'true'
     })
-    print(f"{datetime.now()} - TAKE PROFIT {qty_tp}")
+    print(f"{datetime.now()} - TAKE PROFIT {actual_qty}")
 
 
 def stop_loss():
     global position, status
-    if position == 'LONG':
-        side = "SELL"
-    elif position == 'SHORT':
-        side = "BUY"
-    else:
+    info = get_position_info()
+    if info is None:
+        position = None
+        status = None
         return
-    bingx_request('POST', '/openApi/swap/v2/trade/order', {
-        'symbol': symbol,
-        'side': side,
-        'positionSide': 'BOTH',
-        'type': 'MARKET',
-        'quantity': qty,
-        'reduceOnly': 'true'
-    })
-    print(f"{datetime.now()} - STOP LOSS {qty}")
-    status = None
+    close_position(info['side'], amount=info['amt'])
+    if position == "LONG":
+        position = "LONG"
+        status = None
+    elif position == "SHORT":
+        position = "SHORT"
+        status = None
+    print(f"{datetime.now()} - STOP LOSS {info['amt']}")
 
 
 # ---------- EMA / MACD / SuperTrend ----------
@@ -418,7 +486,6 @@ def main_loop():
                 time.sleep(5)
                 continue
 
-            # Проверка минимальной длины рядов
             if len(df_1h) < 60 or len(df_4h) < 60:
                 print(f"Недостаточно данных: 1H={len(df_1h)}, 4H={len(df_4h)}")
                 time.sleep(5)
@@ -437,7 +504,6 @@ def main_loop():
             macd_state = get_macd_state(df_4h)
             macd_cross_up_4h, macd_cross_down_4h = check_macd_cross(df_4h)
 
-            # Если ключевые индикаторы не рассчитались — пропуск итерации
             if st_1h is None or macd_state is None:
                 print("Индикаторы содержат NaN, пропуск итерации")
                 time.sleep(5)
@@ -451,30 +517,29 @@ def main_loop():
             ema_trend_up = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
             ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
 
-            exchange_position = get_current_position()
-            if exchange_position is not None:
-                position = exchange_position
+            # === ВСЕГДА синхронизируем состояние с биржей ===
+            info = get_position_info()
+            position = info['side'] if info else None
+            pnl = info['pnl_pct'] if info else 0.0
+            pos_amt = info['amt'] if info else 0.0
 
-            pnl = get_unrealized_pnl_percentage() or 0.0
-
-            # STOP LOSS
-            if position == 'LONG' and pnl <= stop_loss_pct:
-                stop_loss()
-                send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
-            elif position == 'SHORT' and pnl <= stop_loss_pct:
+            # ---------- STOP LOSS ----------
+            if position is not None and pnl <= stop_loss_pct:
                 stop_loss()
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
-            # LONG
+            # ---------- ВХОД В LONG ----------
             elif (position != 'LONG'
                   and ema_trend_up
                   and st_1h == 'GREEN'
                   and macd_state == 'BULL'):
-                close_position('SELL')
-                execute_trade('BUY')
+                if position == 'SHORT':
+                    close_position('SHORT', amount=pos_amt)   # BUY reduceOnly
+                execute_trade('BUY')                          # BUY → открывает LONG
                 status = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
+            # ---------- TAKE PROFIT для LONG ----------
             elif position == 'LONG' and status is None and pnl >= 4.0:
                 take_profit(15)
                 status = 'FIRST_TAKE_PROFIT'
@@ -483,18 +548,21 @@ def main_loop():
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'LONG' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(3)
+                position = "LONG"
                 status = None
 
-            # SHORT
+            # ---------- ВХОД В SHORT ----------
             elif (position != 'SHORT'
                   and ema_trend_down
                   and st_1h == 'RED'
                   and macd_state == 'BEAR'):
-                close_position('BUY')
-                execute_trade('SELL')
+                if position == 'LONG':
+                    close_position('LONG', amount=pos_amt)    # SELL reduceOnly
+                execute_trade('SELL')                         # SELL → открывает SHORT
                 status = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
+            # ---------- TAKE PROFIT для SHORT ----------
             elif position == 'SHORT' and status is None and pnl >= 4.0:
                 take_profit(15)
                 status = 'FIRST_TAKE_PROFIT'
@@ -503,6 +571,7 @@ def main_loop():
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
                 take_profit(3)
+                position = "SHORT"
                 status = None
 
             print(f"\n{datetime.now()}")
