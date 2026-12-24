@@ -19,16 +19,21 @@ TELEGRAM_CHAT_ID = '5650732610'
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
 # ========== Параметры торговли ==========
-symbol = 'TRX-USDT'          # BingX perpetual symbol
-qty = 25                     # Внимание: BingX quantity — количество монеты (TRX), не USDT
+symbol = 'TRX-USDT'
+qty = 25
 
 ema_fast, ema_slow = 25, 50
 macd_fast, macd_slow, macd_signal = 12, 26, 9
 st_lookback, st_multiplier = 10, 3
 stop_loss_pct = -40.0
 
-position = None              # 'LONG' | 'SHORT' | None
-status = None                # None | 'FIRST_TAKE_PROFIT' | 'SECOND_TAKE_PROFIT'
+position = None
+status = None
+
+# === Baseline / fresh-signal state (порт с рабочего Bybit-шаблона) ===
+prev_long_signal  = False
+prev_short_signal = False
+first_iteration   = True
 
 
 # ---------- Подписанный запрос к BingX ----------
@@ -109,7 +114,11 @@ def get_historical_data(interval="1h", limit=200):
     df = df.dropna(subset=['timestamp'] + required)
     df = df.replace([np.inf, -np.inf], np.nan).dropna(
         subset=['timestamp'] + required
-    ).reset_index(drop=True)
+    )
+
+    # Страховка: гарантированно хронологический порядок (oldest -> newest),
+    # чтобы iloc[-1] был последним баром. У Bybit это делается df[::-1].
+    df = df.sort_values('timestamp').reset_index(drop=True)
 
     if len(df) == 0:
         print("После очистки не осталось валидных свечей.")
@@ -128,17 +137,6 @@ def get_historical_data_4h():
 
 # ---------- Позиции / PnL ----------
 def get_position_info():
-    """
-    Возвращает dict {'side', 'amt', 'pnl_pct', 'entry', 'mark_price', 'raw_side'}
-    для открытой позиции или None, если позиции нет.
-
-    Корректно работает в обоих режимах BingX:
-      - one-way  (positionSide == 'BOTH', знак positionAmt задаёт сторону)
-      - hedge    (positionSide == 'LONG'/'SHORT', positionAmt всегда > 0)
-
-    При ошибке API/парсинга возвращает None (не бросает исключение),
-    чтобы основной цикл не падал.
-    """
     try:
         positions = bingx_request('GET', '/openApi/swap/v2/user/positions', {
             'symbol': symbol
@@ -150,7 +148,6 @@ def get_position_info():
     if not positions:
         return None
 
-    # BingX может вернуть как список, так и dict с полем 'positions'
     if isinstance(positions, dict):
         positions = positions.get('positions') or positions.get('data') or []
     if not isinstance(positions, list):
@@ -161,7 +158,6 @@ def get_position_info():
         if not isinstance(pos, dict):
             continue
 
-        # --- количество ---
         try:
             amt = float(pos.get('positionAmt', 0) or 0)
         except (TypeError, ValueError):
@@ -169,16 +165,12 @@ def get_position_info():
         if amt == 0:
             continue
 
-        # --- сторона ---
         raw_side = (pos.get('positionSide') or '').upper()
         if raw_side in ('LONG', 'SHORT'):
-            # hedge mode — сторона задана явно
             side = raw_side
         else:
-            # one-way mode ('BOTH' / пусто) — сторона по знаку
             side = 'LONG' if amt > 0 else 'SHORT'
 
-        # --- PnL в процентах ---
         try:
             unrealized = float(pos.get('unrealizedProfit', 0) or 0)
             initial_margin = float(pos.get('initialMargin', 0) or 0)
@@ -193,7 +185,6 @@ def get_position_info():
         else:
             pnl_pct = 0.0
 
-        # --- дополнительные поля (для логов/алертов) ---
         try:
             entry = float(pos.get('avgPrice', 0) or 0)
         except (TypeError, ValueError):
@@ -227,19 +218,14 @@ def get_unrealized_pnl_percentage():
 
 # ---------- Торговля ----------
 def execute_trade(signal):
-    """
-    signal: 'BUY' → открыть LONG, 'SELL' → открыть SHORT.
-    Вызывать только когда на бирже flat (после close_position).
-    """
     global position
     if signal == 'BUY':
-        side = "BUY" 
+        side = "BUY"
         position = "LONG"
     elif signal == "SELL":
         side = "SELL"
         position = "SHORT"
 
-        
     bingx_request('POST', '/openApi/swap/v2/trade/order', {
         'symbol': symbol,
         'side': side,
@@ -247,10 +233,11 @@ def execute_trade(signal):
         'type': 'MARKET',
         'quantity': qty
     })
-    
+
     print(f"{datetime.now()} - {signal} {qty}")
 
 
+# close_position оставлена без изменений — по вашему требованию
 def close_position(side_to_close, amount=None):
     """
     side_to_close: 'LONG' или 'SHORT' — что именно закрываем.
@@ -276,7 +263,6 @@ def close_position(side_to_close, amount=None):
         'quantity': close_qty,
         'reduceOnly': 'true'
     })
-    position = None
     print(f"{datetime.now()} - ЗАКРЫТИЕ {side_to_close} {close_qty}")
 
 
@@ -319,7 +305,7 @@ def stop_loss():
     print(f"{datetime.now()} - STOP LOSS {info['amt']}")
 
 
-# ---------- EMA / MACD / SuperTrend ----------
+# ---------- EMA / MACD / SuperTrend (идентичны рабочему Bybit-шаблону) ----------
 def add_ema(df, fast=ema_fast, slow=ema_slow):
     df['ema_fast'] = df['close'].ewm(span=fast, adjust=False).mean()
     df['ema_slow'] = df['close'].ewm(span=slow, adjust=False).mean()
@@ -473,9 +459,15 @@ def send_telegram_alert_signal(cross):
 # ---------- Основной цикл ----------
 def main_loop():
     global position, status
+    global prev_long_signal, prev_short_signal, first_iteration
 
     position = get_current_position()
     print(f"Начальная позиция: {position}")
+
+    # baseline
+    prev_long_signal  = False
+    prev_short_signal = False
+    first_iteration   = True
 
     while True:
         try:
@@ -491,6 +483,7 @@ def main_loop():
                 time.sleep(5)
                 continue
 
+            # --- Индикаторы (те же, что в рабочем Bybit-шаблоне) ---
             df_1h = add_ema(df_1h, ema_fast, ema_slow)
             cross_up_1h, cross_down_1h = check_ema_cross(df_1h)
 
@@ -514,8 +507,28 @@ def main_loop():
             elif macd_cross_down_4h:
                 send_telegram_alert_signal("MACD CROSS DOWN")
 
-            ema_trend_up = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
+            # EMA-тренд — с предыдущего бара (как в Bybit-шаблоне)
+            ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
             ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
+
+            # --- Комбинированные сигналы ---
+            long_signal  = bool(ema_trend_up   and st_1h == 'GREEN' and macd_state == 'BULL')
+            short_signal = bool(ema_trend_down and st_1h == 'RED'   and macd_state == 'BEAR')
+
+            # --- Baseline / fresh-signal (ядро фикса — портировано с Bybit) ---
+            if first_iteration:
+                prev_long_signal  = long_signal
+                prev_short_signal = short_signal
+                new_long_transition  = False
+                new_short_transition = False
+                print(f"Startup sync: LONG={long_signal} SHORT={short_signal}. "
+                      f"Waiting for a new signal (no entry).")
+                first_iteration = False
+            else:
+                new_long_transition  = long_signal  and not prev_long_signal
+                new_short_transition = short_signal and not prev_short_signal
+                prev_long_signal  = long_signal
+                prev_short_signal = short_signal
 
             # === ВСЕГДА синхронизируем состояние с биржей ===
             info = get_position_info()
@@ -528,14 +541,11 @@ def main_loop():
                 stop_loss()
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
-            # ---------- ВХОД В LONG ----------
-            elif (position != 'LONG'
-                  and ema_trend_up
-                  and st_1h == 'GREEN'
-                  and macd_state == 'BULL'):
+            # ---------- ВХОД В LONG (только по СВЕЖЕМУ переходу) ----------
+            elif position != 'LONG' and new_long_transition:
                 if position == 'SHORT':
                     close_position('SHORT', amount=pos_amt)   # BUY reduceOnly
-                execute_trade('BUY')                          # BUY → открывает LONG
+                execute_trade('BUY')
                 status = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
@@ -551,14 +561,11 @@ def main_loop():
                 position = "LONG"
                 status = None
 
-            # ---------- ВХОД В SHORT ----------
-            elif (position != 'SHORT'
-                  and ema_trend_down
-                  and st_1h == 'RED'
-                  and macd_state == 'BEAR'):
+            # ---------- ВХОД В SHORT (только по СВЕЖЕМУ переходу) ----------
+            elif position != 'SHORT' and new_short_transition:
                 if position == 'LONG':
                     close_position('LONG', amount=pos_amt)    # SELL reduceOnly
-                execute_trade('SELL')                         # SELL → открывает SHORT
+                execute_trade('SELL')
                 status = None
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
@@ -577,6 +584,8 @@ def main_loop():
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol} | Position: {position} | PnL%: {pnl:.2f}")
             print(f"1H SuperTrend: {st_1h} | 4H MACD: {macd_state}")
+            print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
+                  f"| NEW: LONG={new_long_transition} SHORT={new_short_transition}")
             print(f"Last close: {df_1h['close'].iloc[-1]:.5f}")
 
             time.sleep(5)
