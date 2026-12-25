@@ -246,12 +246,8 @@ def close_position(side_to_close, amount=None):
     global position
     if side_to_close == 'LONG':
         order_side = 'SELL'
-        position = 'LONG'
-        status = None
     elif side_to_close == 'SHORT':
         order_side = 'BUY'
-        position = 'SHORT'
-        status = None
     else:
         return
     close_qty = amount if amount else qty
@@ -551,7 +547,7 @@ def main_loop():
 
             # ---------- TAKE PROFIT для LONG ----------
             elif position == 'LONG' and status is None and pnl >= 4.0:
-                take_profit(1=0.0005)
+                take_profit(0.0005)
                 status = 'FIRST_TAKE_PROFIT'
             elif position == 'LONG' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(0.0003)

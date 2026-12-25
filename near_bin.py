@@ -135,10 +135,8 @@ def close_position(signal):
     try:
         if signal == 'BUY' and position == 'SHORT':
             side = "BUY"
-            position = "SHORT"
         elif signal == 'SELL' and position == 'LONG':
             side = "SELL"
-            position ="LONG"
         else:
             return
         client.futures_create_order(

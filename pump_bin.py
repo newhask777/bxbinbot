@@ -135,10 +135,8 @@ def close_position(signal):
     try:
         if signal == 'BUY' and position == 'SHORT':
             side = "BUY"
-            position = "SHORT"
         elif signal == 'SELL' and position == 'LONG':
             side = "SELL"
-            position ="LONG"
         else:
             return
         client.futures_create_order(
@@ -444,7 +442,7 @@ def main_loop():
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
             elif position == 'SHORT' and status is None and pnl >= 4.0:
-                take_profit(200)
+                take_profit(2000)
                 status = 'FIRST_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
                 take_profit(300)

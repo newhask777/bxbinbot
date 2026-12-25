@@ -246,12 +246,8 @@ def close_position(side_to_close, amount=None):
     global position
     if side_to_close == 'LONG':
         order_side = 'SELL'
-        position = 'LONG'
-        status = None
     elif side_to_close == 'SHORT':
         order_side = 'BUY'
-        position = 'SHORT'
-        status = None
     else:
         return
     close_qty = amount if amount else qty
