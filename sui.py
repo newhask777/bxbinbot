@@ -35,6 +35,9 @@ prev_long_signal  = False
 prev_short_signal = False
 first_iteration   = True
 
+# === Память о направлении последней позиции (для блокировки повторного входа) ===
+last_traded_side  = None   # 'LONG' / 'SHORT'
+
 
 # ---------- Подписанный запрос к BingX ----------
 def bingx_request(method, path, params=None):
@@ -116,8 +119,7 @@ def get_historical_data(interval="1h", limit=200):
         subset=['timestamp'] + required
     )
 
-    # Страховка: гарантированно хронологический порядок (oldest -> newest),
-    # чтобы iloc[-1] был последним баром. У Bybit это делается df[::-1].
+    # Гарантированно хронологический порядок (oldest -> newest)
     df = df.sort_values('timestamp').reset_index(drop=True)
 
     if len(df) == 0:
@@ -292,16 +294,11 @@ def stop_loss():
         status = None
         return
     close_position(info['side'], amount=info['amt'])
-    if position == "LONG":
-        position = "LONG"
-        status = None
-    elif position == "SHORT":
-        position = "SHORT"
-        status = None
+    status = None
     print(f"{datetime.now()} - STOP LOSS {info['amt']}")
 
 
-# ---------- EMA / MACD / SuperTrend (идентичны рабочему Bybit-шаблону) ----------
+# ---------- EMA / MACD / SuperTrend ----------
 def add_ema(df, fast=ema_fast, slow=ema_slow):
     df['ema_fast'] = df['close'].ewm(span=fast, adjust=False).mean()
     df['ema_slow'] = df['close'].ewm(span=slow, adjust=False).mean()
@@ -456,6 +453,7 @@ def send_telegram_alert_signal(cross):
 def main_loop():
     global position, status
     global prev_long_signal, prev_short_signal, first_iteration
+    global last_traded_side
 
     position = get_current_position()
     print(f"Начальная позиция: {position}")
@@ -464,6 +462,10 @@ def main_loop():
     prev_long_signal  = False
     prev_short_signal = False
     first_iteration   = True
+
+    # Если на старте уже есть позиция — запоминаем её сторону,
+    # чтобы не открыть повторно ту же после закрытия.
+    last_traded_side = position
 
     while True:
         try:
@@ -479,7 +481,7 @@ def main_loop():
                 time.sleep(5)
                 continue
 
-            # --- Индикаторы (те же, что в рабочем Bybit-шаблоне) ---
+            # --- Индикаторы ---
             df_1h = add_ema(df_1h, ema_fast, ema_slow)
             cross_up_1h, cross_down_1h = check_ema_cross(df_1h)
 
@@ -503,7 +505,7 @@ def main_loop():
             elif macd_cross_down_4h:
                 send_telegram_alert_signal("MACD CROSS DOWN")
 
-            # EMA-тренд — с предыдущего бара (как в Bybit-шаблоне)
+            # EMA-тренд — с предыдущего бара
             ema_trend_up   = df_1h['ema_fast'].iloc[-2] > df_1h['ema_slow'].iloc[-2]
             ema_trend_down = df_1h['ema_fast'].iloc[-2] < df_1h['ema_slow'].iloc[-2]
 
@@ -511,7 +513,7 @@ def main_loop():
             long_signal  = bool(ema_trend_up   and st_1h == 'GREEN' and macd_state == 'BULL')
             short_signal = bool(ema_trend_down and st_1h == 'RED'   and macd_state == 'BEAR')
 
-            # --- Baseline / fresh-signal (ядро фикса — портировано с Bybit) ---
+            # --- Baseline / fresh-signal ---
             if first_iteration:
                 prev_long_signal  = long_signal
                 prev_short_signal = short_signal
@@ -532,13 +534,29 @@ def main_loop():
             pnl = info['pnl_pct'] if info else 0.0
             pos_amt = info['amt'] if info else 0.0
 
+            # --- Память о направлении последней позиции ---
+            # Пока позиция активна — запоминаем её сторону.
+            # После закрытия (position == None) last_traded_side НЕ сбрасываем,
+            # поэтому повторный вход в ту же сторону блокируется.
+            if position is not None:
+                last_traded_side = position
+
+            # Разблокировка: когда на графике появился явный противоположный сигнал
+            # (устойчивый — противоположный активен, а "наш" уже нет).
+            if position is None and last_traded_side == 'LONG'  and short_signal and not long_signal:
+                last_traded_side = None
+                print(f"{datetime.now()} - Разблокировка LONG-стороны: получен устойчивый SHORT-сигнал")
+            elif position is None and last_traded_side == 'SHORT' and long_signal  and not short_signal:
+                last_traded_side = None
+                print(f"{datetime.now()} - Разблокировка SHORT-стороны: получен устойчивый LONG-сигнал")
+
             # ---------- STOP LOSS ----------
             if position is not None and pnl <= stop_loss_pct:
                 stop_loss()
                 send_telegram_alert(df_1h, df_4h, st_1h, macd_state)
 
-            # ---------- ВХОД В LONG (только по СВЕЖЕМУ переходу) ----------
-            elif position != 'LONG' and new_long_transition:
+            # ---------- ВХОД В LONG (свежий переход + не заблокировано) ----------
+            elif position != 'LONG' and new_long_transition and last_traded_side != 'LONG':
                 if position == 'SHORT':
                     close_position('SHORT', amount=pos_amt)   # BUY reduceOnly
                 execute_trade('BUY')
@@ -557,8 +575,8 @@ def main_loop():
                 position = "LONG"
                 status = None
 
-            # ---------- ВХОД В SHORT (только по СВЕЖЕМУ переходу) ----------
-            elif position != 'SHORT' and new_short_transition:
+            # ---------- ВХОД В SHORT (свежий переход + не заблокировано) ----------
+            elif position != 'SHORT' and new_short_transition and last_traded_side != 'SHORT':
                 if position == 'LONG':
                     close_position('LONG', amount=pos_amt)    # SELL reduceOnly
                 execute_trade('SELL')
@@ -570,10 +588,10 @@ def main_loop():
                 take_profit(150)
                 status = 'FIRST_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'FIRST_TAKE_PROFIT' and pnl >= 8.0:
-                take_profit(70)
+                take_profit(30)
                 status = 'SECOND_TAKE_PROFIT'
             elif position == 'SHORT' and status == 'SECOND_TAKE_PROFIT' and pnl >= 12.0:
-                take_profit(30)
+                take_profit(20)
                 position = "SHORT"
                 status = None
 
@@ -582,6 +600,7 @@ def main_loop():
             print(f"1H SuperTrend: {st_1h} | 4H MACD: {macd_state}")
             print(f"Signal now: LONG={long_signal} SHORT={short_signal} "
                   f"| NEW: LONG={new_long_transition} SHORT={new_short_transition}")
+            print(f"Last traded side (lock): {last_traded_side}")
             print(f"Last close: {df_1h['close'].iloc[-1]:.5f}")
 
             time.sleep(5)
