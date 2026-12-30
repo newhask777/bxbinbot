@@ -1,5 +1,5 @@
 {
-  "side": "LONG",
+  "side": null,
   "last_signal_key": "LONG:2026-12-30T12:00:00",
-  "last_closed_side": null
+  "last_closed_side": "LONG"
 }

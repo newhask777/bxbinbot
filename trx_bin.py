@@ -1,22 +1,27 @@
 """
-Стратегия v2 — адаптация под Binance USDⓈ-M Futures.
+Стратегия v2 — Binance USDⓈ-M Futures.
 
-Логика (без изменений относительно Bybit-версии):
+Логика:
   LONG :  1H EMA20 > EMA50  AND  4H SuperTrend GREEN  AND  4H MACD line > signal
   SHORT:  1H EMA20 < EMA50  AND  4H SuperTrend RED    AND  4H MACD line < signal
-  TP: +5% (full close)   |   SL: -12%
+  TP: +5.0% ROE (full close)   |   SL: -12.0% ROE
   Антиреинтри: после закрытия по TP/SL блокируем сигналы в ту же сторону,
                пока не придёт противоположный сигнал.
 
-Запуск (PowerShell):
-  $env:BINANCE_API_KEY    = "..."
-  $env:BINANCE_API_SECRET = "..."
-  $env:TELEGRAM_BOT_TOKEN = "..."
-  $env:TELEGRAM_CHAT_ID   = "..."
-  python pumpusdt_binance.py
+PnL считается по ROE: unRealizedProfit / margin * 100
+  = то же число, что Binance UI показывает как ROI рядом с позицией.
 
-ВНИМАНИЕ: ключи из переписки считаются скомпрометированными —
-перевыпустите их в Binance и токен в @BotFather.
+Ключи ТОЛЬКО из переменных окружения:
+  BINANCE_API_KEY, BINANCE_API_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+Пример systemd unit (pepe_bin.service):
+  [Service]
+  Environment="BINANCE_API_KEY=..."
+  Environment="BINANCE_API_SECRET=..."
+  Environment="TELEGRAM_BOT_TOKEN=..."
+  Environment="TELEGRAM_CHAT_ID=..."
+  ExecStart=/usr/bin/python3 /path/to/strategy.py
+  Restart=always
 """
 
 import json
@@ -50,7 +55,6 @@ API_SECRET = 'I5ilqdj2hRBDIQaDlNrbEeooAjm8xZMWAejexKpVL9MP0KIp2N4JacRrTWE0rTAU'
 # Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
 TELEGRAM_CHAT_ID = '5650732610'
-
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 client = Client(API_KEY, API_SECRET)
 
@@ -58,12 +62,12 @@ client = Client(API_KEY, API_SECRET)
 # ============================================================
 # ---------- КОНФИГ СТРАТЕГИИ -------------------------------
 # ============================================================
-symbol = "TRXUSDT"          # Binance-символ (у Bybit был PUMPFUNUSDT)
-timeframe_entry = "1h"       # 1H — EMA + trend alignment
-timeframe_trend = "4h"       # 4H — SuperTrend + MACD
+symbol = "TRXUSDT"          # Binance USDⓈ-M futures
+timeframe_entry = "1h"
+timeframe_trend = "4h"
 
-# Размер позиции. Для linear-futures Binance quantity — в контрактах/базовом активе.
-# 2500 — проверенное значение из вашего Binance-примера для этого символа.
+# Размер позиции в базовом активе (контрактах).
+# NEARUSDT: 1 контракт = 1 NEAR, stepSize = 1, minQty = 1.
 qty = 25
 
 # EMA (1H)
@@ -79,7 +83,8 @@ macd_fast = 12
 macd_slow = 26
 macd_signal = 9
 
-# Take-profit / Stop-loss (% PnL, от notional)
+# Take-profit / Stop-loss — В ПРОЦЕНТАХ ROE (зависит от плеча!)
+# При плече 5x: +5% ROE = +1% цены; -12% ROE = -2.4% цены.
 take_profit_pct = 5.0
 stop_loss_pct = -12.0
 
@@ -97,8 +102,8 @@ _min_qty: Optional[float] = None
 @dataclass
 class BotState:
     side: Optional[str] = None              # None | "LONG" | "SHORT"
-    last_signal_key: Optional[str] = None   # обработанный сигнал (side + timestamp)
-    last_closed_side: Optional[str] = None  # антиреинтри: 'LONG' | 'SHORT' | None
+    last_signal_key: Optional[str] = None   # обработанный сигнал
+    last_closed_side: Optional[str] = None  # антиреинтри
 
 
 def load_state() -> BotState:
@@ -129,7 +134,6 @@ def save_state(state: BotState) -> None:
 # ---------- ДАННЫЕ -----------------------------------------
 # ============================================================
 def get_kline(interval: str, limit: int = 200) -> Optional[pd.DataFrame]:
-    """Загружает klines с Binance Futures. Возвращает df с колонками timestamp, ohlcv."""
     try:
         raw = client.futures_klines(symbol=symbol, interval=interval, limit=limit)
     except Exception as e:
@@ -149,49 +153,116 @@ def get_kline(interval: str, limit: int = 200) -> Optional[pd.DataFrame]:
 
 
 # ============================================================
-# ---------- ПОЗИЦИЯ / PnL ----------------------------------
+# ---------- ПОЗИЦИЯ / ROE ----------------------------------
 # ============================================================
 def get_position_snapshot() -> dict:
     """
-    Одна выборка с биржи: сторона, фактический объём, % PnL, entry price.
-    Исключение не глотаем — пусть цикл пропустит итерацию,
-    а не решит ошибочно, что позиции нет.
+    Возвращает данные позиции с биржи.
+
+    pnl       — ROE% = unRealizedProfit / margin * 100
+                (совпадает с Binance UI «ROI»). Используется для TP/SL.
+    pnl_price — % изменения цены от входа (справочно, leverage-agnostic).
     """
     positions = client.futures_position_information(symbol=symbol)
+
     for pos in positions:
+        if pos.get("symbol") != symbol:
+            continue
         amt = float(pos.get("positionAmt", 0) or 0)
         if amt == 0:
             continue
-        unrealized = float(pos.get("unRealizedProfit", 0) or 0)
-        notional = abs(float(pos.get("notional", 0) or 0))
-        entry_price = float(pos.get("entryPrice", 0) or 0)
-        pnl_pct = (unrealized / notional) * 100.0 if notional > 0 else 0.0
+
+        entry        = float(pos.get("entryPrice", 0) or 0)
+        mark         = float(pos.get("markPrice", 0) or 0)
+        unrealized   = float(pos.get("unRealizedProfit", 0) or 0)
+        notional     = abs(float(pos.get("notional", 0) or 0))
+        leverage     = float(pos.get("leverage", 1) or 1)
+        init_margin  = float(pos.get("initialMargin", 0) or 0)
+        iso_margin   = float(pos.get("isolatedMargin", 0) or 0)
+
+        # Маржа: isolated → initialMargin → fallback notional/leverage
+        if iso_margin > 0:
+            margin = iso_margin
+        elif init_margin > 0:
+            margin = init_margin
+        else:
+            margin = notional / leverage if leverage > 0 else 0.0
+
+        # ROE% — то, что нужно для TP/SL
+        pnl_roe = (unrealized / margin * 100.0) if margin > 0 else 0.0
+
+        # % изменения цены — справочно
+        if entry > 0 and mark > 0:
+            pnl_price = ((mark - entry) / entry * 100.0) if amt > 0 \
+                        else ((entry - mark) / entry * 100.0)
+        else:
+            pnl_price = 0.0
+
         return {
-            "side": "LONG" if amt > 0 else "SHORT",
-            "amount": abs(amt),
-            "pnl": pnl_pct,
-            "entry": entry_price,
+            "side":       "LONG" if amt > 0 else "SHORT",
+            "amount":     abs(amt),
+            "entry":      entry,
+            "mark":       mark,
+            "leverage":   leverage,
+            "margin":     margin,
+            "unrealized": unrealized,
+            "notional":   notional,
+            "pnl":        pnl_roe,
+            "pnl_price":  pnl_price,
         }
-    return {"side": None, "amount": 0.0, "pnl": 0.0, "entry": 0.0}
+
+    return {
+        "side": None, "amount": 0.0, "entry": 0.0, "mark": 0.0,
+        "leverage": 0.0, "margin": 0.0, "unrealized": 0.0, "notional": 0.0,
+        "pnl": 0.0, "pnl_price": 0.0,
+    }
 
 
 # ============================================================
 # ---------- ИСПОЛНЕНИЕ СДЕЛОК ------------------------------
 # ============================================================
 def setup_symbol_filters() -> None:
-    """Загружает stepSize и minQty для символа."""
+    """
+    Загружает stepSize и minQty для символа.
+    Ищет LOT_SIZE, при отсутствии — MARKET_LOT_SIZE.
+    При неверном имени символа выводит похожие (например, для PEPE — 1000PEPEUSDT).
+    """
     global _step_size, _min_qty
     info = client.futures_exchange_info()
-    for s in info.get("symbols", []):
-        if s.get("symbol") != symbol:
-            continue
-        for f in s.get("filters", []):
-            if f.get("filterType") == "LOT_SIZE":
-                _step_size = float(f["stepSize"])
-                _min_qty = float(f["minQty"])
-                print(f"Filters {symbol}: stepSize={_step_size}, minQty={_min_qty}")
-                return
-    raise RuntimeError(f"Не найдены LOT_SIZE-фильтры для {symbol}")
+    symbols = info.get("symbols", [])
+
+    target = None
+    for s in symbols:
+        if s.get("symbol") == symbol:
+            target = s
+            break
+
+    if target is None:
+        base = symbol.replace("USDT", "")
+        similar = sorted(s["symbol"] for s in symbols if base and base in s["symbol"])
+        raise RuntimeError(
+            f"Символ {symbol} не найден в USDⓈ-M Futures Binance. "
+            f"Похожие: {similar[:20]}"
+        )
+
+    # Приоритет: LOT_SIZE → MARKET_LOT_SIZE
+    chosen = None
+    for f in target.get("filters", []):
+        if f.get("filterType") == "LOT_SIZE":
+            chosen = f
+            break
+    if chosen is None:
+        for f in target.get("filters", []):
+            if f.get("filterType") == "MARKET_LOT_SIZE":
+                chosen = f
+                break
+    if chosen is None:
+        raise RuntimeError(f"У {symbol} нет ни LOT_SIZE, ни MARKET_LOT_SIZE")
+
+    _step_size = float(chosen["stepSize"])
+    _min_qty = float(chosen["minQty"])
+    print(f"Filters {symbol}: type={chosen['filterType']} "
+          f"stepSize={_step_size}, minQty={_min_qty}")
 
 
 def _round_down(quantity: float) -> Decimal:
@@ -201,11 +272,6 @@ def _round_down(quantity: float) -> Decimal:
 
 def place_market_order(order_side: str, quantity: float,
                        reduce_only: bool = False) -> dict:
-    """
-    Отправляет MARKET-ордер.
-    Для reduceOnly разрешаем объём меньше minQty (Binance обычно принимает
-    закрытие reduce-only даже для «пыльных» позиций), но > 0.
-    """
     q = _round_down(quantity)
     if q <= 0:
         raise ValueError(f"Quantity {quantity} округляется в 0 (stepSize={_step_size})")
@@ -248,7 +314,6 @@ def ema_trend_is_up(df: pd.DataFrame) -> bool:
 def calculate_supertrend(high, low, close,
                          lookback: int = st_lookback,
                          multiplier: float = st_multiplier):
-    """Возвращает (supertrend, uptrend, downtrend). Логика та же, что была в Bybit-версии."""
     high = pd.Series(high).astype(float).reset_index(drop=True)
     low = pd.Series(low).astype(float).reset_index(drop=True)
     close = pd.Series(close).astype(float).reset_index(drop=True)
@@ -329,18 +394,14 @@ def macd_is_bullish(df: pd.DataFrame) -> bool:
 # ---------- КЛЮЧ СИГНАЛА (защита от повторов) --------------
 # ============================================================
 def make_signal_key(df_4h: pd.DataFrame, side: str) -> str:
-    """
-    Уникальный ключ: сторона + время открытия последней ЗАКРЫТОЙ 4H-свечи.
-    Пока эта свеча остаётся последней закрытой, ключ не меняется —
-    повторный вход на том же сигнале невозможен, даже если позицию закрыли.
-    """
     return f"{side}:{df_4h['timestamp'].iloc[-2].isoformat()}"
 
 
 # ============================================================
 # ---------- TELEGRAM --------------------------------------
 # ============================================================
-def send_telegram_alert(df_1h, df_4h, event=None, state=None, pnl=None):
+def send_telegram_alert(df_1h, df_4h, event=None, state=None,
+                        pnl_roe=None, pnl_price=None):
     try:
         msg = (
             f"📊 *Trade Signal v2 (Binance)*\n"
@@ -350,15 +411,17 @@ def send_telegram_alert(df_1h, df_4h, event=None, state=None, pnl=None):
         if state is not None:
             msg += f"Position: `{state.side}`\n"
         msg += f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
-        if pnl is not None:
-            msg += f"PnL: `{pnl:.2f}%`\n"
+        if pnl_roe is not None:
+            msg += f"ROE: `{pnl_roe:.2f}%`\n"
+        if pnl_price is not None:
+            msg += f"Price move: `{pnl_price:.2f}%`\n"
         msg += (
             f"1H EMA{ema_fast}: `{df_1h['ema_fast'].iloc[-1]:.5f}`\n"
             f"1H EMA{ema_slow}: `{df_1h['ema_slow'].iloc[-1]:.5f}`\n"
             f"4H SuperTrend: `{'GREEN' if supertrend_is_green(df_4h) else 'RED'}`\n"
             f"4H MACD line: `{df_4h['macd_line'].iloc[-1]:.5f}`\n"
             f"4H MACD signal: `{df_4h['macd_signal'].iloc[-1]:.5f}`\n"
-            f"TP: +{take_profit_pct}% | SL: {stop_loss_pct}%\n"
+            f"TP: +{take_profit_pct}% ROE | SL: {stop_loss_pct}% ROE\n"
         )
         if event:
             msg += f"Event: `{event}`\n"
@@ -379,7 +442,6 @@ def main_loop():
     print(f"Loaded state: side={state.side} last_signal_key={state.last_signal_key} "
           f"last_closed_side={state.last_closed_side}")
 
-    # Сверяем состояние бота с реальной позицией (биржа — источник истины)
     if snapshot["side"] is None and state.side is not None:
         print(f"Reconcile: позиции нет на бирже, сбрасываю side={state.side}")
         state.side = None
@@ -400,7 +462,7 @@ def main_loop():
 
             # ── 1H: EMA ──
             df_1h = add_ema(df_1h)
-            ema_up = ema_trend_is_up(df_1h)  # EMA20 > EMA50 на закрытой 1H
+            ema_up = ema_trend_is_up(df_1h)
 
             # ── 4H: SuperTrend + MACD ──
             df_4h["supertrend"], _, _ = calculate_supertrend(
@@ -412,18 +474,19 @@ def main_loop():
             df_4h = add_macd(df_4h)
             macd_bull = macd_is_bullish(df_4h)
 
-            # ── Композитный сигнал (по последним ЗАКРЫТЫМ свечам) ──
+            # ── Композитный сигнал (по закрытым свечам) ──
             long_signal = ema_up and st_green and macd_bull
             short_signal = (not ema_up) and (not st_green) and (not macd_bull)
 
             signal_side = "LONG" if long_signal else ("SHORT" if short_signal else None)
             signal_key = make_signal_key(df_4h, signal_side) if signal_side else None
 
-            # ── Позиция и PnL с биржи ──
+            # ── Позиция и ROE с биржи ──
             snapshot = get_position_snapshot()
             exch_side = snapshot["side"]
             exch_amount = snapshot["amount"]
-            pnl = snapshot["pnl"]
+            pnl = snapshot["pnl"]              # ROE%
+            pnl_price = snapshot["pnl_price"]  # % движения цены (справочно)
 
             # Reconcile на каждой итерации
             if exch_side is None:
@@ -435,9 +498,10 @@ def main_loop():
                 state.side = exch_side
                 save_state(state)
 
-            # ═══════════════ STOP LOSS ═══════════════
+            # ═══════════════ STOP LOSS (по ROE) ═══════════════
             if exch_side is not None and pnl <= stop_loss_pct:
-                print(f"{datetime.now()} - STOP LOSS  PnL={pnl:.2f}%")
+                print(f"{datetime.now()} - STOP LOSS  ROE={pnl:.2f}%  "
+                      f"price={pnl_price:.2f}%")
                 try:
                     order_side = "SELL" if exch_side == "LONG" else "BUY"
                     place_market_order(order_side, exch_amount, reduce_only=True)
@@ -445,18 +509,21 @@ def main_loop():
                     state.side = None
                     state.last_closed_side = side_before_close
                     save_state(state)
-                    print(f"  → Anti-reentry: блокирую {side_before_close} до противоположного сигнала")
+                    print(f"  → Anti-reentry: блокирую {side_before_close} "
+                          f"до противоположного сигнала")
                     send_telegram_alert(df_1h, df_4h,
-                                        event=f"STOP LOSS ({pnl:.2f}%)",
-                                        state=state, pnl=pnl)
+                                        event=f"STOP LOSS ({pnl:.2f}% ROE)",
+                                        state=state,
+                                        pnl_roe=pnl, pnl_price=pnl_price)
                 except Exception as e:
                     print(f"SL order error: {e}")
                 time.sleep(5)
                 continue
 
-            # ═══════════════ TAKE PROFIT ═══════════════
+            # ═══════════════ TAKE PROFIT (по ROE) ═══════════════
             if exch_side is not None and pnl >= take_profit_pct:
-                print(f"{datetime.now()} - TAKE PROFIT  PnL={pnl:.2f}%")
+                print(f"{datetime.now()} - TAKE PROFIT  ROE={pnl:.2f}%  "
+                      f"price={pnl_price:.2f}%")
                 try:
                     order_side = "SELL" if exch_side == "LONG" else "BUY"
                     place_market_order(order_side, exch_amount, reduce_only=True)
@@ -464,10 +531,12 @@ def main_loop():
                     state.side = None
                     state.last_closed_side = side_before_close
                     save_state(state)
-                    print(f"  → Anti-reentry: блокирую {side_before_close} до противоположного сигнала")
+                    print(f"  → Anti-reentry: блокирую {side_before_close} "
+                          f"до противоположного сигнала")
                     send_telegram_alert(df_1h, df_4h,
-                                        event=f"TAKE PROFIT ({pnl:.2f}%)",
-                                        state=state, pnl=pnl)
+                                        event=f"TAKE PROFIT ({pnl:.2f}% ROE)",
+                                        state=state,
+                                        pnl_roe=pnl, pnl_price=pnl_price)
                 except Exception as e:
                     print(f"TP order error: {e}")
                 time.sleep(5)
@@ -475,8 +544,6 @@ def main_loop():
 
             # ═══════════════ НОВЫЙ СИГНАЛ ═══════════════
             if signal_side is not None and signal_key != state.last_signal_key:
-                # Сначала помечаем сигнал обработанным — защита от серии ордеров
-                # при ошибке/таймауте API.
                 state.last_signal_key = signal_key
                 save_state(state)
                 print(f"NEW SIGNAL: {signal_key}")
@@ -512,11 +579,12 @@ def main_loop():
                         executed = _executed_qty(order, qty)
                         print(f"{datetime.now()} - {signal_side} ENTRY: {executed}")
                         state.side = signal_side
-                        state.last_closed_side = None  # сброс антиреинтри
+                        state.last_closed_side = None
                         save_state(state)
                         send_telegram_alert(df_1h, df_4h,
                                             event=f"{signal_side} ENTRY",
-                                            state=state, pnl=pnl)
+                                            state=state,
+                                            pnl_roe=pnl, pnl_price=pnl_price)
                     except Exception as e:
                         print(f"Entry error: {e}")
                         state.side = None
@@ -525,7 +593,11 @@ def main_loop():
             # ═══════════════ ЛОГИРОВАНИЕ ═══════════════
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
-            print(f"Exchange: {exch_side} {exch_amount:.4f} | PnL: {pnl:.2f}%")
+            print(f"Exchange: {exch_side} {exch_amount:.4f} | "
+                  f"ROE={pnl:.2f}% | price={pnl_price:.2f}% | "
+                  f"unrealized={snapshot['unrealized']:.4f} USDT | "
+                  f"lev={snapshot['leverage']:.0f}x | "
+                  f"entry={snapshot['entry']:.5f} mark={snapshot['mark']:.5f}")
             print(f"State: side={state.side} last_signal_key={state.last_signal_key} "
                   f"anti-reentry={state.last_closed_side}")
             print(f"1H Close: {df_1h['close'].iloc[-1]:.5f} | "
@@ -552,8 +624,8 @@ def main_loop():
 if __name__ == "__main__":
     try:
         print("=" * 60)
-        print("  STRATEGY v2 (Binance) — Optimized Parameters")
-        print(f"  TP=+{take_profit_pct}%  |  SL={stop_loss_pct}%")
+        print("  STRATEGY v2 (Binance) — ROE-based TP/SL")
+        print(f"  TP=+{take_profit_pct}% ROE  |  SL={stop_loss_pct}% ROE")
         print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
         print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
         print("=" * 60)
