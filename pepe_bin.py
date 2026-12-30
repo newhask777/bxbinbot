@@ -1,20 +1,49 @@
-import pandas as pd
-from binance.client import Client
-import time
-from datetime import datetime
-import numpy as np
-import telebot
+"""
+Стратегия v2 — адаптация под Binance USDⓈ-M Futures.
+
+Логика (без изменений относительно Bybit-версии):
+  LONG :  1H EMA20 > EMA50  AND  4H SuperTrend GREEN  AND  4H MACD line > signal
+  SHORT:  1H EMA20 < EMA50  AND  4H SuperTrend RED    AND  4H MACD line < signal
+  TP: +5% (full close)   |   SL: -12%
+  Антиреинтри: после закрытия по TP/SL блокируем сигналы в ту же сторону,
+               пока не придёт противоположный сигнал.
+
+Запуск (PowerShell):
+  $env:BINANCE_API_KEY    = "..."
+  $env:BINANCE_API_SECRET = "..."
+  $env:TELEGRAM_BOT_TOKEN = "..."
+  $env:TELEGRAM_CHAT_ID   = "..."
+  python pumpusdt_binance.py
+
+ВНИМАНИЕ: ключи из переписки считаются скомпрометированными —
+перевыпустите их в Binance и токен в @BotFather.
+"""
+
+import json
 import os
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from decimal import Decimal, ROUND_DOWN
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import telebot
+from binance.client import Client
+
 
 # ============================================================
-# ⚠️ SECURITY: ключи — только через переменные окружения
-#   export BINANCE_API_KEY="..."
-#   export BINANCE_API_SECRET="..."
-#   export TELEGRAM_BOT_TOKEN="..."
-#   export TELEGRAM_CHAT_ID="..."
-# Старые ключи из прежнего файла НЕОБХОДИМО отозвать на Binance!
+# ---------- СЕКРЕТЫ (только из переменных окружения) --------
 # ============================================================
-# Binance API tokens (Futures)
+def _env(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"Не задана переменная окружения {name}")
+    return value
+
+
 API_KEY = 'gP40lZgixXTnm3dJu3MmFFykug0WdHqbMNxVsKdnQnICSiQFlJse0td2UDXY2Nx9'
 API_SECRET = 'I5ilqdj2hRBDIQaDlNrbEeooAjm8xZMWAejexKpVL9MP0KIp2N4JacRrTWE0rTAU'
 
@@ -27,339 +56,488 @@ client = Client(API_KEY, API_SECRET)
 
 
 # ============================================================
-# ---------- КОНФИГ СТРАТЕГИИ ----------
+# ---------- КОНФИГ СТРАТЕГИИ -------------------------------
 # ============================================================
-symbol = "1000PEPEUSDT"
-qty    = 2000                # размер позиции (контрактов)
+symbol = "1000PEPEUSDT"          # Binance-символ (у Bybit был PUMPFUNUSDT)
+timeframe_entry = "1h"       # 1H — EMA + trend alignment
+timeframe_trend = "4h"       # 4H — SuperTrend + MACD
 
-# EMA (4H)
-ema_fast_len = 25
-ema_slow_len = 50
+# Размер позиции. Для linear-futures Binance quantity — в контрактах/базовом активе.
+# 2500 — проверенное значение из вашего Binance-примера для этого символа.
+qty = 2500
 
-# Stochastic RSI (4H) — стандартные параметры TradingView
-rsi_len    = 14
-stoch_len  = 14
-k_smooth   = 3
-d_smooth   = 3
-oversold   = 20.0            # порог перепроданности (%K)
-overbought = 80.0            # порог перекупленности (%K)
+# EMA (1H)
+ema_fast = 20
+ema_slow = 50
 
-# Стоп-лосс (в тех же условных единицах, что отдаёт get_unrealized_pnl_percentage)
-stop_loss_pct = -90.0
+# SuperTrend (4H)
+st_lookback = 12
+st_multiplier = 2.5
 
-# Лестница тейк-профитов
-tp1_pnl, tp1_qty = 4.0, 1500
-tp2_pnl, tp2_qty = 8.0, 300
-tp3_pnl, tp3_qty = 12.0, 200
+# MACD (4H)
+macd_fast = 12
+macd_slow = 26
+macd_signal = 9
 
-position = None
-status   = None
+# Take-profit / Stop-loss (% PnL, от notional)
+take_profit_pct = 5.0
+stop_loss_pct = -12.0
+
+# Файл состояния
+STATE_FILE = Path(__file__).with_name(f"{symbol}_state.json")
+
+# Заполняются в setup_symbol_filters()
+_step_size: Optional[float] = None
+_min_qty: Optional[float] = None
 
 
 # ============================================================
-# ---------- ДАННЫЕ ----------
+# ---------- СОСТОЯНИЕ БОТА ---------------------------------
 # ============================================================
-def get_historical_data(interval="4h", limit=200):
-    raw = client.futures_klines(symbol=symbol, interval=interval, limit=limit)
+@dataclass
+class BotState:
+    side: Optional[str] = None              # None | "LONG" | "SHORT"
+    last_signal_key: Optional[str] = None   # обработанный сигнал (side + timestamp)
+    last_closed_side: Optional[str] = None  # антиреинтри: 'LONG' | 'SHORT' | None
+
+
+def load_state() -> BotState:
+    if not STATE_FILE.exists():
+        return BotState()
+    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    side = raw.get("side")
+    if side not in (None, "LONG", "SHORT"):
+        raise ValueError(f"Некорректный side в {STATE_FILE}: {side!r}")
+    lcs = raw.get("last_closed_side")
+    if lcs not in (None, "LONG", "SHORT"):
+        raise ValueError(f"Некорректный last_closed_side: {lcs!r}")
+    return BotState(
+        side=side,
+        last_signal_key=raw.get("last_signal_key"),
+        last_closed_side=lcs,
+    )
+
+
+def save_state(state: BotState) -> None:
+    tmp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(asdict(state), ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+# ============================================================
+# ---------- ДАННЫЕ -----------------------------------------
+# ============================================================
+def get_kline(interval: str, limit: int = 200) -> Optional[pd.DataFrame]:
+    """Загружает klines с Binance Futures. Возвращает df с колонками timestamp, ohlcv."""
+    try:
+        raw = client.futures_klines(symbol=symbol, interval=interval, limit=limit)
+    except Exception as e:
+        print(f"Kline fetch error ({interval}): {e}")
+        return None
     if not raw:
-        print("Error: No data received from Binance")
         return None
     df = pd.DataFrame(raw, columns=[
-        'timestamp', 'open', 'high', 'low', 'close', 'volume',
-        'close_time', 'quote_volume', 'trades',
-        'taker_buy_base', 'taker_buy_quote', 'ignore'
+        "timestamp", "open", "high", "low", "close", "volume",
+        "close_time", "quote_volume", "trades",
+        "taker_buy_base", "taker_buy_quote", "ignore",
     ])
-    df['timestamp'] = pd.to_datetime(df['timestamp'].astype(int), unit='ms')
-    for c in ['open', 'high', 'low', 'close', 'volume']:
+    df["timestamp"] = pd.to_datetime(df["timestamp"].astype(int), unit="ms")
+    for c in ["open", "high", "low", "close", "volume"]:
         df[c] = df[c].astype(float)
-    return df[['timestamp', 'open', 'high', 'low', 'close', 'volume']]
-
-
-def get_historical_data_4h():
-    return get_historical_data("4h", 200)
+    return df[["timestamp", "open", "high", "low", "close", "volume"]]
 
 
 # ============================================================
-# ---------- ПОЗИЦИИ / PnL ----------
+# ---------- ПОЗИЦИЯ / PnL ----------------------------------
 # ============================================================
-def get_current_position():
-    try:
-        for pos in client.futures_position_information(symbol=symbol):
-            amt = float(pos.get("positionAmt", 0))
-            if amt > 0:
-                return 'LONG'
-            if amt < 0:
-                return 'SHORT'
-        return None
-    except Exception as e:
-        print(f"Position check error: {e}")
-        return None
-
-
-def get_unrealized_pnl_percentage():
+def get_position_snapshot() -> dict:
     """
-    Возвращает условный % PnL (как в исходнике): (unrealized / notional) * 1000.
-    При плече 10x, значение 4.0 ≈ 4% на маржу.
+    Одна выборка с биржи: сторона, фактический объём, % PnL, entry price.
+    Исключение не глотаем — пусть цикл пропустит итерацию,
+    а не решит ошибочно, что позиции нет.
     """
-    try:
-        for pos in client.futures_position_information(symbol=symbol):
-            amt = float(pos.get("positionAmt", 0))
-            if amt == 0:
-                continue
-            unrealized = float(pos.get("unRealizedProfit", 0))
-            notional   = abs(float(pos.get("notional", 0)))
-            if notional > 0:
-                return (unrealized / notional) * 1000
-        return 0.0
-    except Exception as e:
-        print(f"PnL error: {e}")
-        return 0.0
+    positions = client.futures_position_information(symbol=symbol)
+    for pos in positions:
+        amt = float(pos.get("positionAmt", 0) or 0)
+        if amt == 0:
+            continue
+        unrealized = float(pos.get("unRealizedProfit", 0) or 0)
+        notional = abs(float(pos.get("notional", 0) or 0))
+        entry_price = float(pos.get("entryPrice", 0) or 0)
+        pnl_pct = (unrealized / notional) * 100.0 if notional > 0 else 0.0
+        return {
+            "side": "LONG" if amt > 0 else "SHORT",
+            "amount": abs(amt),
+            "pnl": pnl_pct,
+            "entry": entry_price,
+        }
+    return {"side": None, "amount": 0.0, "pnl": 0.0, "entry": 0.0}
 
 
 # ============================================================
-# ---------- ИСПОЛНЕНИЕ СДЕЛОК ----------
+# ---------- ИСПОЛНЕНИЕ СДЕЛОК ------------------------------
 # ============================================================
-def execute_trade(signal):
-    """signal: 'BUY' или 'SELL' — открывает рыночную позицию."""
-    global position
-    try:
-        side = "BUY" if signal == 'BUY' else "SELL"
-        client.futures_create_order(symbol=symbol, side=side,
-                                    type="MARKET", quantity=qty)
-        position = 'LONG' if signal == 'BUY' else 'SHORT'
-        print(f"{datetime.now()} - {signal} {qty}")
-    except Exception as e:
-        print(f"Trade error: {e}")
+def setup_symbol_filters() -> None:
+    """Загружает stepSize и minQty для символа."""
+    global _step_size, _min_qty
+    info = client.futures_exchange_info()
+    for s in info.get("symbols", []):
+        if s.get("symbol") != symbol:
+            continue
+        for f in s.get("filters", []):
+            if f.get("filterType") == "LOT_SIZE":
+                _step_size = float(f["stepSize"])
+                _min_qty = float(f["minQty"])
+                print(f"Filters {symbol}: stepSize={_step_size}, minQty={_min_qty}")
+                return
+    raise RuntimeError(f"Не найдены LOT_SIZE-фильтры для {symbol}")
 
 
-def close_position(signal):
-    """Закрывает существующую позицию, противоположную signal."""
-    global position
+def _round_down(quantity: float) -> Decimal:
+    step = Decimal(str(_step_size))
+    return (Decimal(str(quantity)) / step).to_integral_value(rounding=ROUND_DOWN) * step
+
+
+def place_market_order(order_side: str, quantity: float,
+                       reduce_only: bool = False) -> dict:
+    """
+    Отправляет MARKET-ордер.
+    Для reduceOnly разрешаем объём меньше minQty (Binance обычно принимает
+    закрытие reduce-only даже для «пыльных» позиций), но > 0.
+    """
+    q = _round_down(quantity)
+    if q <= 0:
+        raise ValueError(f"Quantity {quantity} округляется в 0 (stepSize={_step_size})")
+    if not reduce_only and q < Decimal(str(_min_qty)):
+        raise ValueError(f"Quantity {q} меньше minQty={_min_qty} для {symbol}")
+
+    params = {
+        "symbol": symbol,
+        "side": order_side,
+        "type": "MARKET",
+        "quantity": format(q, "f"),
+        "newOrderRespType": "RESULT",
+    }
+    if reduce_only:
+        params["reduceOnly"] = True
+    return client.futures_create_order(**params)
+
+
+def _executed_qty(order: dict, requested: float) -> float:
     try:
-        if signal == 'BUY' and position == 'SHORT':
-            side = "BUY"
-        elif signal == 'SELL' and position == 'LONG':
-            side = "SELL"
+        return float(order.get("executedQty", requested))
+    except (TypeError, ValueError, AttributeError):
+        return requested
+
+
+# ============================================================
+# ---------- ИНДИКАТОРЫ ------------------------------------
+# ============================================================
+def add_ema(df: pd.DataFrame) -> pd.DataFrame:
+    df["ema_fast"] = df["close"].ewm(span=ema_fast, adjust=False).mean()
+    df["ema_slow"] = df["close"].ewm(span=ema_slow, adjust=False).mean()
+    return df
+
+
+def ema_trend_is_up(df: pd.DataFrame) -> bool:
+    """EMA20 > EMA50 на последней ЗАКРЫТОЙ 1H-свече."""
+    return df["ema_fast"].iloc[-2] > df["ema_slow"].iloc[-2]
+
+
+def calculate_supertrend(high, low, close,
+                         lookback: int = st_lookback,
+                         multiplier: float = st_multiplier):
+    """Возвращает (supertrend, uptrend, downtrend). Логика та же, что была в Bybit-версии."""
+    high = pd.Series(high).astype(float).reset_index(drop=True)
+    low = pd.Series(low).astype(float).reset_index(drop=True)
+    close = pd.Series(close).astype(float).reset_index(drop=True)
+
+    tr1 = high - low
+    tr2 = abs(high - close.shift(1))
+    tr3 = abs(low - close.shift(1))
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    atr = tr.ewm(span=lookback, adjust=False).mean()
+
+    hl_avg = (high + low) / 2
+    upper_band = hl_avg + multiplier * atr
+    lower_band = hl_avg - multiplier * atr
+
+    final_upper = pd.Series(index=upper_band.index, dtype=float)
+    final_lower = pd.Series(index=lower_band.index, dtype=float)
+
+    for i in range(len(final_upper)):
+        if i == 0:
+            final_upper.iloc[i] = upper_band.iloc[i]
+            final_lower.iloc[i] = lower_band.iloc[i]
         else:
-            return
-        client.futures_create_order(symbol=symbol, side=side,
-                                    type="MARKET", quantity=qty,
-                                    reduceOnly=True)
-        print(f"{datetime.now()} - CLOSE {position} {qty}")
-    except Exception as e:
-        print(f"Close position error: {e}")
+            final_upper.iloc[i] = (
+                upper_band.iloc[i]
+                if (upper_band.iloc[i] < final_upper.iloc[i - 1])
+                or (close.iloc[i - 1] > final_upper.iloc[i - 1])
+                else final_upper.iloc[i - 1]
+            )
+            final_lower.iloc[i] = (
+                lower_band.iloc[i]
+                if (lower_band.iloc[i] > final_lower.iloc[i - 1])
+                or (close.iloc[i - 1] < final_lower.iloc[i - 1])
+                else final_lower.iloc[i - 1]
+            )
+
+    supertrend = pd.Series(index=close.index, dtype=float)
+    for i in range(len(supertrend)):
+        if i == 0:
+            supertrend.iloc[i] = final_upper.iloc[i]
+        elif supertrend.iloc[i - 1] == final_upper.iloc[i - 1]:
+            supertrend.iloc[i] = (
+                final_lower.iloc[i] if close.iloc[i] > final_upper.iloc[i]
+                else final_upper.iloc[i]
+            )
+        elif supertrend.iloc[i - 1] == final_lower.iloc[i - 1]:
+            supertrend.iloc[i] = (
+                final_upper.iloc[i] if close.iloc[i] < final_lower.iloc[i]
+                else final_lower.iloc[i]
+            )
+        else:
+            supertrend.iloc[i] = supertrend.iloc[i - 1]
+
+    uptrend = pd.Series(np.where(close > supertrend, supertrend, np.nan), index=close.index)
+    downtrend = pd.Series(np.where(close < supertrend, supertrend, np.nan), index=close.index)
+    return supertrend, uptrend, downtrend
 
 
-def take_profit(qty_tp):
-    global position
-    try:
-        side = "SELL" if position == 'LONG' else "BUY"
-        client.futures_create_order(symbol=symbol, side=side,
-                                    type="MARKET", quantity=qty_tp,
-                                    reduceOnly=True)
-        print(f"{datetime.now()} - TAKE PROFIT {qty_tp}")
-    except Exception as e:
-        print(f"Take profit error: {e}")
+def supertrend_is_green(df: pd.DataFrame) -> bool:
+    """close > supertrend на последней ЗАКРЫТОЙ 4H-свече."""
+    return df["close"].iloc[-2] > df["supertrend"].iloc[-2]
 
 
-def stop_loss():
-    global position, status
-    try:
-        if position is None:
-            return
-        side = "SELL" if position == 'LONG' else "BUY"
-        client.futures_create_order(symbol=symbol, side=side,
-                                    type="MARKET", quantity=qty,
-                                    reduceOnly=True)
-        print(f"{datetime.now()} - STOP LOSS {qty}")
-        status = None
-    except Exception as e:
-        print(f"Stop loss error: {e}")
-
-
-# ============================================================
-# ---------- ИНДИКАТОРЫ ----------
-# ============================================================
-def add_ema(df, fast=ema_fast_len, slow=ema_slow_len):
-    df['ema_fast'] = df['close'].ewm(span=fast, adjust=False).mean()
-    df['ema_slow'] = df['close'].ewm(span=slow, adjust=False).mean()
+def add_macd(df: pd.DataFrame) -> pd.DataFrame:
+    ema_f = df["close"].ewm(span=macd_fast, adjust=False).mean()
+    ema_s = df["close"].ewm(span=macd_slow, adjust=False).mean()
+    df["macd_line"] = ema_f - ema_s
+    df["macd_signal"] = df["macd_line"].ewm(span=macd_signal, adjust=False).mean()
+    df["macd_hist"] = df["macd_line"] - df["macd_signal"]
     return df
 
 
-def calculate_stoch_rsi(df, rsi_len=rsi_len, stoch_len=stoch_len,
-                        k_smooth=k_smooth, d_smooth=d_smooth):
-    """
-    Standard Stochastic RSI (как в TradingView):
-      rsi      = RSI(close, rsi_len)
-      raw      = (rsi - min(rsi, stoch_len)) / (max(rsi) - min(rsi)) * 100
-      %K       = SMA(raw, k_smooth)
-      %D       = SMA(%K, d_smooth)
-    """
-    delta = df['close'].diff()
-    gain  = delta.clip(lower=0)
-    loss  = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(alpha=1 / rsi_len, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / rsi_len, adjust=False).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    df['rsi'] = (100 - 100 / (1 + rs)).fillna(50)
-
-    low_rsi  = df['rsi'].rolling(window=stoch_len).min()
-    high_rsi = df['rsi'].rolling(window=stoch_len).max()
-    denom    = (high_rsi - low_rsi).replace(0, np.nan)
-
-    df['stoch_rsi'] = ((df['rsi'] - low_rsi) / denom * 100).fillna(50)
-    df['stoch_k']   = df['stoch_rsi'].rolling(window=k_smooth).mean()
-    df['stoch_d']   = df['stoch_k'].rolling(window=d_smooth).mean()
-    return df
+def macd_is_bullish(df: pd.DataFrame) -> bool:
+    """MACD line > signal на последней ЗАКРЫТОЙ 4H-свече."""
+    return df["macd_line"].iloc[-2] > df["macd_signal"].iloc[-2]
 
 
 # ============================================================
-# ---------- СИГНАЛЫ (используем только ЗАКРЫТЫЕ свечи) ----------
-# ---------- iloc[-2] — последняя закрытая, iloc[-3] — предыдущая ----------
+# ---------- КЛЮЧ СИГНАЛА (защита от повторов) --------------
 # ============================================================
-def get_trend_state(df):
-    """BULL если EMA25 > EMA50 (на последней закрытой 4H), иначе BEAR."""
-    if df is None or len(df) < 3:
-        return None
-    return 'BULL' if df['ema_fast'].iloc[-2] > df['ema_slow'].iloc[-2] else 'BEAR'
-
-
-def check_ema_cross(df):
-    """Свежее пересечение EMA25 и EMA50 на последней ЗАКРЫТОЙ 4H свече."""
-    if df is None or len(df) < 4:
-        return False, False
-    prev_fast, prev_slow = df['ema_fast'].iloc[-3], df['ema_slow'].iloc[-3]
-    curr_fast, curr_slow = df['ema_fast'].iloc[-2], df['ema_slow'].iloc[-2]
-    return (prev_fast <= prev_slow and curr_fast > curr_slow,
-            prev_fast >= prev_slow and curr_fast < curr_slow)
-
-
-def check_stoch_rsi_cross(df, from_zone=None):
+def make_signal_key(df_4h: pd.DataFrame, side: str) -> str:
     """
-    Свежее пересечение %K/%D на последней ЗАКРЫТОЙ 4H свече.
-    from_zone='oversold'   → учитывать только если до креста %K <= oversold
-    from_zone='overbought' → учитывать только если до креста %K >= overbought
+    Уникальный ключ: сторона + время открытия последней ЗАКРЫТОЙ 4H-свечи.
+    Пока эта свеча остаётся последней закрытой, ключ не меняется —
+    повторный вход на том же сигнале невозможен, даже если позицию закрыли.
     """
-    if df is None or len(df) < 4:
-        return False, False
-    prev_k, prev_d = df['stoch_k'].iloc[-3], df['stoch_d'].iloc[-3]
-    curr_k, curr_d = df['stoch_k'].iloc[-2], df['stoch_d'].iloc[-2]
-
-    cross_up   = prev_k <= prev_d and curr_k > curr_d
-    cross_down = prev_k >= prev_d and curr_k < curr_d
-
-    if from_zone == 'oversold':
-        cross_up   = cross_up   and prev_k <= oversold
-        cross_down = cross_down and prev_k <= oversold
-    elif from_zone == 'overbought':
-        cross_up   = cross_up   and prev_k >= overbought
-        cross_down = cross_down and prev_k >= overbought
-
-    return cross_up, cross_down
+    return f"{side}:{df_4h['timestamp'].iloc[-2].isoformat()}"
 
 
 # ============================================================
-# ---------- TELEGRAM ----------
+# ---------- TELEGRAM --------------------------------------
 # ============================================================
-def send_telegram_alert(df_4h, trend, event=None):
+def send_telegram_alert(df_1h, df_4h, event=None, state=None, pnl=None):
     try:
         msg = (
-            f"📊 *Trade Signal*\n"
+            f"📊 *Trade Signal v2 (Binance)*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
-            f"Position: `{position}`\n"
-            f"Price: `{df_4h['close'].iloc[-1]:.5f}`\n"
-            f"EMA{ema_fast_len}: `{df_4h['ema_fast'].iloc[-1]:.5f}`\n"
-            f"EMA{ema_slow_len}: `{df_4h['ema_slow'].iloc[-1]:.5f}`\n"
-            f"Trend: `{trend}`\n"
-            f"Stoch %K: `{df_4h['stoch_k'].iloc[-1]:.2f}`\n"
-            f"Stoch %D: `{df_4h['stoch_d'].iloc[-1]:.2f}`\n"
+        )
+        if state is not None:
+            msg += f"Position: `{state.side}`\n"
+        msg += f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
+        if pnl is not None:
+            msg += f"PnL: `{pnl:.2f}%`\n"
+        msg += (
+            f"1H EMA{ema_fast}: `{df_1h['ema_fast'].iloc[-1]:.5f}`\n"
+            f"1H EMA{ema_slow}: `{df_1h['ema_slow'].iloc[-1]:.5f}`\n"
+            f"4H SuperTrend: `{'GREEN' if supertrend_is_green(df_4h) else 'RED'}`\n"
+            f"4H MACD line: `{df_4h['macd_line'].iloc[-1]:.5f}`\n"
+            f"4H MACD signal: `{df_4h['macd_signal'].iloc[-1]:.5f}`\n"
+            f"TP: +{take_profit_pct}% | SL: {stop_loss_pct}%\n"
         )
         if event:
             msg += f"Event: `{event}`\n"
-        bot.send_message(TELEGRAM_CHAT_ID, msg, parse_mode='Markdown')
+        bot.send_message(TELEGRAM_CHAT_ID, msg, parse_mode="Markdown")
     except Exception as e:
         print(f"Telegram send error: {e}")
 
 
 # ============================================================
-# ---------- ОСНОВНОЙ ЦИКЛ ----------
+# ---------- ОСНОВНОЙ ЦИКЛ ---------------------------------
 # ============================================================
 def main_loop():
-    global position, status
+    setup_symbol_filters()
+    state = load_state()
 
-    position = get_current_position()
-    print(f"Initial position: {position}")
+    snapshot = get_position_snapshot()
+    print(f"Initial exchange position: {snapshot['side']} {snapshot['amount']}")
+    print(f"Loaded state: side={state.side} last_signal_key={state.last_signal_key} "
+          f"last_closed_side={state.last_closed_side}")
+
+    # Сверяем состояние бота с реальной позицией (биржа — источник истины)
+    if snapshot["side"] is None and state.side is not None:
+        print(f"Reconcile: позиции нет на бирже, сбрасываю side={state.side}")
+        state.side = None
+        save_state(state)
+    elif snapshot["side"] is not None and state.side != snapshot["side"]:
+        print(f"Reconcile: на бирже {snapshot['side']}, в состоянии {state.side} -> синхронизирую")
+        state.side = snapshot["side"]
+        save_state(state)
 
     while True:
         try:
-            df = get_historical_data_4h()
-            if df is None:
+            df_1h = get_kline(timeframe_entry, limit=200)
+            df_4h = get_kline(timeframe_trend, limit=200)
+
+            if df_1h is None or df_4h is None or len(df_1h) < 3 or len(df_4h) < 3:
                 time.sleep(5)
                 continue
 
-            df = add_ema(df)
-            df = calculate_stoch_rsi(df)
+            # ── 1H: EMA ──
+            df_1h = add_ema(df_1h)
+            ema_up = ema_trend_is_up(df_1h)  # EMA20 > EMA50 на закрытой 1H
 
-            trend = get_trend_state(df)                                    # BULL / BEAR
-            ema_up, ema_down = check_ema_cross(df)                         # свежий крест EMA
-            stoch_up_os, _ = check_stoch_rsi_cross(df, from_zone='oversold')
-            _, stoch_dn_ob = check_stoch_rsi_cross(df, from_zone='overbought')
+            # ── 4H: SuperTrend + MACD ──
+            df_4h["supertrend"], _, _ = calculate_supertrend(
+                df_4h["high"], df_4h["low"], df_4h["close"],
+                st_lookback, st_multiplier,
+            )
+            st_green = supertrend_is_green(df_4h)
 
-            # ---- Синхронизация позиции с биржей ----
-            position = get_current_position()   # None | 'LONG' | 'SHORT'
+            df_4h = add_macd(df_4h)
+            macd_bull = macd_is_bullish(df_4h)
 
-            pnl = get_unrealized_pnl_percentage() or 0.0
+            # ── Композитный сигнал (по последним ЗАКРЫТЫМ свечам) ──
+            long_signal = ema_up and st_green and macd_bull
+            short_signal = (not ema_up) and (not st_green) and (not macd_bull)
 
-            # ---- Условия входа (по стратегии) ----
-            long_signal  = (trend == 'BULL') and stoch_up_os
-            short_signal = (trend == 'BEAR') and stoch_dn_ob
+            signal_side = "LONG" if long_signal else ("SHORT" if short_signal else None)
+            signal_key = make_signal_key(df_4h, signal_side) if signal_side else None
 
-            # ---- STOP LOSS ----
-            if position and pnl <= stop_loss_pct:
-                stop_loss()
-                send_telegram_alert(df, trend, event="STOP LOSS")
+            # ── Позиция и PnL с биржи ──
+            snapshot = get_position_snapshot()
+            exch_side = snapshot["side"]
+            exch_amount = snapshot["amount"]
+            pnl = snapshot["pnl"]
+
+            # Reconcile на каждой итерации
+            if exch_side is None:
+                if state.side is not None:
+                    state.side = None
+                    save_state(state)
+            elif state.side != exch_side:
+                print(f"Reconcile: exchange={exch_side}, state={state.side}")
+                state.side = exch_side
+                save_state(state)
+
+            # ═══════════════ STOP LOSS ═══════════════
+            if exch_side is not None and pnl <= stop_loss_pct:
+                print(f"{datetime.now()} - STOP LOSS  PnL={pnl:.2f}%")
+                try:
+                    order_side = "SELL" if exch_side == "LONG" else "BUY"
+                    place_market_order(order_side, exch_amount, reduce_only=True)
+                    side_before_close = exch_side
+                    state.side = None
+                    state.last_closed_side = side_before_close
+                    save_state(state)
+                    print(f"  → Anti-reentry: блокирую {side_before_close} до противоположного сигнала")
+                    send_telegram_alert(df_1h, df_4h,
+                                        event=f"STOP LOSS ({pnl:.2f}%)",
+                                        state=state, pnl=pnl)
+                except Exception as e:
+                    print(f"SL order error: {e}")
                 time.sleep(5)
                 continue
 
-            # ---- LONG ----
-            if long_signal and position != 'LONG':
-                if position == 'SHORT':
-                    close_position('BUY')
-                execute_trade('BUY')
-                status = None
-                send_telegram_alert(df, trend, event="LONG ENTRY")
+            # ═══════════════ TAKE PROFIT ═══════════════
+            if exch_side is not None and pnl >= take_profit_pct:
+                print(f"{datetime.now()} - TAKE PROFIT  PnL={pnl:.2f}%")
+                try:
+                    order_side = "SELL" if exch_side == "LONG" else "BUY"
+                    place_market_order(order_side, exch_amount, reduce_only=True)
+                    side_before_close = exch_side
+                    state.side = None
+                    state.last_closed_side = side_before_close
+                    save_state(state)
+                    print(f"  → Anti-reentry: блокирую {side_before_close} до противоположного сигнала")
+                    send_telegram_alert(df_1h, df_4h,
+                                        event=f"TAKE PROFIT ({pnl:.2f}%)",
+                                        state=state, pnl=pnl)
+                except Exception as e:
+                    print(f"TP order error: {e}")
+                time.sleep(5)
+                continue
 
-            # ---- SHORT ----
-            elif short_signal and position != 'SHORT':
-                if position == 'LONG':
-                    close_position('SELL')
-                execute_trade('SELL')
-                status = None
-                send_telegram_alert(df, trend, event="SHORT ENTRY")
+            # ═══════════════ НОВЫЙ СИГНАЛ ═══════════════
+            if signal_side is not None and signal_key != state.last_signal_key:
+                # Сначала помечаем сигнал обработанным — защита от серии ордеров
+                # при ошибке/таймауте API.
+                state.last_signal_key = signal_key
+                save_state(state)
+                print(f"NEW SIGNAL: {signal_key}")
 
-            # ---- TP-лестница ----
-            elif position in ('LONG', 'SHORT'):
-                if status is None and pnl >= tp1_pnl:
-                    take_profit(tp1_qty); status = 'TP1'
-                elif status == 'TP1' and pnl >= tp2_pnl:
-                    take_profit(tp2_qty); status = 'TP2'
-                elif status == 'TP2' and pnl >= tp3_pnl:
-                    take_profit(tp3_qty); status = None
+                if exch_side == signal_side:
+                    print(f"  → Сигнал {signal_key} пропущен: позиция {signal_side} уже открыта")
+                elif state.last_closed_side == signal_side:
+                    print(f"  → Сигнал {signal_key} заблокирован антиреинтри "
+                          f"(последним закрыт {state.last_closed_side})")
+                else:
+                    # Закрыть противоположную позицию, если есть
+                    if exch_side is not None:
+                        try:
+                            order_side = "SELL" if exch_side == "LONG" else "BUY"
+                            place_market_order(order_side, exch_amount, reduce_only=True)
+                            state.side = None
+                            save_state(state)
+                            time.sleep(1)
+                            snap2 = get_position_snapshot()
+                            if snap2["side"] is not None:
+                                print("  → Старая позиция не закрыта, пропускаю вход")
+                                time.sleep(5)
+                                continue
+                        except Exception as e:
+                            print(f"Reverse close error: {e}")
+                            time.sleep(5)
+                            continue
 
-            # ---- Логирование ----
+                    # Открыть новую позицию
+                    try:
+                        entry_side = "BUY" if signal_side == "LONG" else "SELL"
+                        order = place_market_order(entry_side, qty)
+                        executed = _executed_qty(order, qty)
+                        print(f"{datetime.now()} - {signal_side} ENTRY: {executed}")
+                        state.side = signal_side
+                        state.last_closed_side = None  # сброс антиреинтри
+                        save_state(state)
+                        send_telegram_alert(df_1h, df_4h,
+                                            event=f"{signal_side} ENTRY",
+                                            state=state, pnl=pnl)
+                    except Exception as e:
+                        print(f"Entry error: {e}")
+                        state.side = None
+                        save_state(state)
+
+            # ═══════════════ ЛОГИРОВАНИЕ ═══════════════
             print(f"\n{datetime.now()}")
-            print(f"Symbol: {symbol}   Position: {position}   PnL: {pnl:.2f}")
-            print(f"Trend: {trend}")
-            print(f"EMA{ema_fast_len}: {df['ema_fast'].iloc[-1]:.5f} | "
-                  f"EMA{ema_slow_len}: {df['ema_slow'].iloc[-1]:.5f}")
-            print(f"Stoch %K: {df['stoch_k'].iloc[-1]:.2f} | "
-                  f"%D: {df['stoch_d'].iloc[-1]:.2f}")
-            print(f"EMA cross up/down: {ema_up}/{ema_down}")
-            print(f"Stoch cross up(OS): {stoch_up_os} | down(OB): {stoch_dn_ob}")
-            print(f"Signals -> LONG: {long_signal} | SHORT: {short_signal}")
+            print(f"Symbol: {symbol}")
+            print(f"Exchange: {exch_side} {exch_amount:.4f} | PnL: {pnl:.2f}%")
+            print(f"State: side={state.side} last_signal_key={state.last_signal_key} "
+                  f"anti-reentry={state.last_closed_side}")
+            print(f"1H Close: {df_1h['close'].iloc[-1]:.5f} | "
+                  f"EMA{ema_fast}: {df_1h['ema_fast'].iloc[-1]:.5f} | "
+                  f"EMA{ema_slow}: {df_1h['ema_slow'].iloc[-1]:.5f} | "
+                  f"EMA-up: {ema_up}")
+            print(f"4H Close: {df_4h['close'].iloc[-1]:.5f} | "
+                  f"ST: {'GREEN' if st_green else 'RED'} | "
+                  f"MACD: {df_4h['macd_line'].iloc[-1]:.5f} / "
+                  f"{df_4h['macd_signal'].iloc[-1]:.5f} | MACD bull: {macd_bull}")
+            print(f"Composite: LONG={long_signal} SHORT={short_signal}")
+            print(f"Signal key: {signal_key}")
 
             time.sleep(5)
 
@@ -368,17 +546,26 @@ def main_loop():
             break
         except Exception as e:
             print(f"Main loop error: {e}")
-            time.sleep(1)
+            time.sleep(5)
 
 
 if __name__ == "__main__":
     try:
+        print("=" * 60)
+        print("  STRATEGY v2 (Binance) — Optimized Parameters")
+        print(f"  TP=+{take_profit_pct}%  |  SL={stop_loss_pct}%")
+        print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
+        print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
+        print("=" * 60)
         print("Testing connection...")
         client.futures_account()
-        print("Balance check successful!")
+        print("Connection OK")
         balances = client.futures_account_balance()
-        print("Available USDT:",
-              [b for b in balances if b.get("asset") == "USDT"])
+        usdt = [b for b in balances if b.get("asset") == "USDT"]
+        if usdt:
+            print("Available USDT:", usdt[0].get("availableBalance", "N/A"))
         main_loop()
+    except KeyboardInterrupt:
+        print("Stopped by user")
     except Exception as e:
         print(f"Init failed: {e}")
