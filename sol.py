@@ -1,33 +1,38 @@
 # -*- coding: utf-8 -*-
 """
-BingX AVAX-USDT: младший таймфрейм 15m, старший — 1h.
+BingX HYPE-USDT: младший таймфрейм 1h, старший — 4h.
 
 Вход в LONG только при одновременном выполнении условий:
-  * EMA(25) > EMA(50) на предыдущем баре 15m;
-  * SuperTrend(10, 3) на 15m имеет направление GREEN;
-  * MACD(12, 26, 9) на 1h выше сигнальной линии (состояние BULL);
-  * Stochastic RSI на 15m: на предыдущем баре обе линии %K и %D
+  * EMA(25) > EMA(50) на предыдущем закрытом баре 1h (тренд вверх);
+  * SuperTrend(10, 3) на 1h имеет направление GREEN;
+  * Stochastic RSI на 1h: на предыдущем баре обе линии %K и %D
     находились в зоне перепроданности (<= stoch_oversold), а на текущем
-    %K пересекла %D снизу вверх.
+    %K пересекла %D снизу вверх;
+  * EMA(25) > EMA(50) на 4h — старший таймфрейм подтверждает
+    сонаправленный тренд (тоже вверх).
 
 Вход в SHORT зеркальный:
-  * EMA(25) < EMA(50) на предыдущем баре 15m;
-  * SuperTrend(10, 3) на 15m имеет направление RED;
-  * MACD(12, 26, 9) на 1h ниже сигнальной линии (состояние BEAR);
-  * Stochastic RSI на 15m: на предыдущем баре обе линии %K и %D
+  * EMA(25) < EMA(50) на предыдущем закрытом баре 1h (тренд вниз);
+  * SuperTrend(10, 3) на 1h имеет направление RED;
+  * Stochastic RSI на 1h: на предыдущем баре обе линии %K и %D
     находились в зоне перекупленности (>= stoch_overbought), а на текущем
-    %K пересекла %D сверху вниз.
+    %K пересекла %D сверху вниз;
+  * EMA(25) < EMA(50) на 4h — старший таймфрейм подтверждает
+    сонаправленный тренд (тоже вниз).
 
 Вход выполняется только по свежему переходу полного сигнала.
-Логика baseline, блокировки повторного входа, стоп-лосса и тейк-профитов
-сохранена из исходного кода.
+Защита от повторного входа в ту же сторону после полного или частичного
+тейк-профита либо стоп-лосса реализована через last_traded_side.
+
+Разблокировка last_traded_side происходит только при появлении устойчивого
+противоположного комбинированного сигнала.
 
 Перед запуском задайте переменные окружения (PowerShell):
   $env:BINGX_API_KEY          = "..."
   $env:BINGX_API_SECRET       = "..."
   $env:TELEGRAM_BOT_TOKEN     = "..."
   $env:TELEGRAM_CHAT_ID       = "..."
-  python bingx_avaxusdt_stochrsi_15m_1h.py
+  python bingx_hypeusdt_1h_4h.py
 
 ВАЖНО: ключи и токен, вставленные в переписку, считаются
 скомпрометированными. Перевыпустите их до запуска. В этом файле секреты
@@ -69,13 +74,12 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 symbol = "SOL-USDT"
 qty = 1
 
-# Младший таймфрейм: EMA, SuperTrend, Stochastic RSI.
-# Старший таймфрейм: MACD.
-lower_timeframe = "15m"
-higher_timeframe = "1h"
+# Младший таймфрейм: EMA, SuperTrend, Stochastic RSI — вход по нему.
+# Старший таймфрейм: только EMA 25/50 как фильтр сонаправленности.
+lower_timeframe = "1h"
+higher_timeframe = "4h"
 
 ema_fast, ema_slow = 25, 50
-macd_fast, macd_slow, macd_signal = 12, 26, 9
 st_lookback, st_multiplier = 10, 3
 
 # Stochastic RSI (стандартные параметры TradingView)
@@ -124,7 +128,7 @@ def bingx_request(method, path, params=None):
 
 
 # ---------- Данные ----------
-def get_historical_data(interval="15m", limit=200):
+def get_historical_data(interval="1h", limit=200):
     raw = bingx_request(
         "GET",
         "/openApi/swap/v3/quote/klines",
@@ -199,11 +203,13 @@ def get_historical_data(interval="15m", limit=200):
     return df[["timestamp", "open", "high", "low", "close", "volume"]]
 
 
-def get_historical_data_15m():
+def get_data_lower():
+    """Данные младшего таймфрейма (1h)."""
     return get_historical_data(lower_timeframe, 200)
 
 
-def get_historical_data_1h():
+def get_data_higher():
+    """Данные старшего таймфрейма (4h)."""
     return get_historical_data(higher_timeframe, 200)
 
 
@@ -283,11 +289,6 @@ def get_position_info():
 def get_current_position():
     info = get_position_info()
     return info["side"] if info else None
-
-
-def get_unrealized_pnl_percentage():
-    info = get_position_info()
-    return info["pnl_pct"] if info else 0.0
 
 
 # ---------- Торговля ----------
@@ -383,56 +384,46 @@ def stop_loss():
     print(f"{datetime.now()} - STOP LOSS {info['amt']}")
 
 
-# ---------- EMA / MACD / SuperTrend ----------
+# ---------- EMA ----------
 def add_ema(df, fast=ema_fast, slow=ema_slow):
     df["ema_fast"] = df["close"].ewm(span=fast, adjust=False).mean()
     df["ema_slow"] = df["close"].ewm(span=slow, adjust=False).mean()
     return df
 
 
-def check_ema_cross(df):
-    if df is None or len(df) < 3:
-        return False, False
-    prev_fast, prev_slow = df["ema_fast"].iloc[-2], df["ema_slow"].iloc[-2]
-    curr_fast, curr_slow = df["ema_fast"].iloc[-1], df["ema_slow"].iloc[-1]
-    if any(pd.isna([prev_fast, prev_slow, curr_fast, curr_slow])):
-        return False, False
-    cross_up = prev_fast <= prev_slow and curr_fast > curr_slow
-    cross_down = prev_fast >= prev_slow and curr_fast < curr_slow
-    return cross_up, cross_down
-
-
-def calculate_macd(df, fast=macd_fast, slow=macd_slow, signal=macd_signal):
-    df["EMA12"] = df["close"].ewm(span=fast, adjust=False).mean()
-    df["EMA26"] = df["close"].ewm(span=slow, adjust=False).mean()
-    df["MACD"] = df["EMA12"] - df["EMA26"]
-    df["Signal"] = df["MACD"].ewm(span=signal, adjust=False).mean()
-    df["Hist"] = df["MACD"] - df["Signal"]
-    return df
-
-
-def get_macd_state(df):
+def get_ema_trend_on_prev_bar(df):
+    """
+    Возвращает направление EMA-тренда на предыдущем закрытом баре.
+    (t_prev_up, t_prev_down) — тренд вверх / вниз.
+    """
     if df is None or len(df) < 2:
-        return None
-    macd_val = df["MACD"].iloc[-1]
-    sig_val = df["Signal"].iloc[-1]
-    if pd.isna(macd_val) or pd.isna(sig_val):
-        return None
-    return "BULL" if macd_val > sig_val else "BEAR"
-
-
-def check_macd_cross(df):
-    if df is None or len(df) < 3:
         return False, False
-    prev_macd, prev_signal = df["MACD"].iloc[-2], df["Signal"].iloc[-2]
-    curr_macd, curr_signal = df["MACD"].iloc[-1], df["Signal"].iloc[-1]
-    if any(pd.isna([prev_macd, prev_signal, curr_macd, curr_signal])):
+    prev_fast = df["ema_fast"].iloc[-2]
+    prev_slow = df["ema_slow"].iloc[-2]
+    if pd.isna(prev_fast) or pd.isna(prev_slow):
         return False, False
-    cross_up = prev_macd <= prev_signal and curr_macd > curr_signal
-    cross_down = prev_macd >= prev_signal and curr_macd < curr_signal
-    return cross_up, cross_down
+    up = bool(prev_fast > prev_slow)
+    down = bool(prev_fast < prev_slow)
+    return up, down
 
 
+def get_ema_trend_current(df):
+    """
+    Возвращает направление EMA-тренда на текущем (последнем) баре.
+    Используется для фильтра старшего таймфрейма.
+    """
+    if df is None or len(df) < 1:
+        return False, False
+    cur_fast = df["ema_fast"].iloc[-1]
+    cur_slow = df["ema_slow"].iloc[-1]
+    if pd.isna(cur_fast) or pd.isna(cur_slow):
+        return False, False
+    up = bool(cur_fast > cur_slow)
+    down = bool(cur_fast < cur_slow)
+    return up, down
+
+
+# ---------- SuperTrend ----------
 def calculate_supertrend(high, low, close, lookback=10, multiplier=3):
     high = pd.Series(high).astype(float).reset_index(drop=True)
     low = pd.Series(low).astype(float).reset_index(drop=True)
@@ -553,9 +544,6 @@ def add_stochastic_rsi(
 ):
     """
     Добавляет в df столбцы stoch_rsi, stoch_rsi_k и stoch_rsi_d.
-
-    Сначала считается RSI Уайлдера, затем его положение в диапазоне
-    за stoch_period баров, после чего %K и %D сглаживаются SMA.
     """
     if df is None or len(df) == 0:
         return df
@@ -565,8 +553,6 @@ def add_stochastic_rsi(
     highest_rsi = rsi.rolling(stoch_period, min_periods=stoch_period).max()
     rsi_range = highest_rsi - lowest_rsi
 
-    # Если диапазон нулевой, стохастик не определён. Для стабильности
-    # отдаём нейтральные 50, чтобы NaNs не ломали дальнейшие расчёты.
     raw_stoch = (
         (rsi - lowest_rsi).div(rsi_range.where(rsi_range != 0)) * 100.0
     ).mask((rsi_range == 0) & rsi.notna(), 50.0)
@@ -587,7 +573,7 @@ def get_stoch_rsi_entry_signals(
     overbought=stoch_overbought,
 ):
     """
-    Возвращает (long_ok, short_ok) для Stochastic RSI на 15m.
+    Возвращает (long_ok, short_ok) для Stochastic RSI на младшем TF (1h).
 
     long_ok: на предыдущем баре %K и %D были <= oversold, а на текущем
              %K пересекла %D снизу вверх.
@@ -618,60 +604,54 @@ def get_stoch_rsi_entry_signals(
     return long_ok, short_ok
 
 
+# ---------- Комбинированные сигналы ----------
 def build_entry_signals(
-    ema_trend_up,
-    ema_trend_down,
+    ema_1h_up,
+    ema_1h_down,
     stoch_long_ok,
     stoch_short_ok,
-    st_15m,
-    macd_state,
+    st_1h,
+    ema_4h_up,
+    ema_4h_down,
 ):
-    """Полный сигнал: прежние условия EMA + SuperTrend + MACD и Stoch RSI."""
+    """
+    Полный сигнал:
+    - EMA 1h: тренд на предыдущем баре;
+    - SuperTrend 1h: направление GREEN/RED;
+    - Stochastic RSI 1h: пересечение в зонах;
+    - EMA 4h: сонаправленный тренд на текущем баре.
+    """
     long_signal = bool(
-        ema_trend_up
-        and st_15m == "GREEN"
-        and macd_state == "BULL"
+        ema_1h_up
+        and st_1h == "GREEN"
         and stoch_long_ok
+        and ema_4h_up
     )
     short_signal = bool(
-        ema_trend_down
-        and st_15m == "RED"
-        and macd_state == "BEAR"
+        ema_1h_down
+        and st_1h == "RED"
         and stoch_short_ok
+        and ema_4h_down
     )
     return long_signal, short_signal
 
 
 # ---------- Telegram ----------
-def send_telegram_alert(df_15m, df_1h, st_15m, macd_state):
+def send_telegram_alert(df_1h, df_4h, st_1h):
     try:
         message = (
             f"📊 *Trade Signal*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
             f"Position: `{position}`\n"
-            f"Price 15m: `{df_15m['close'].iloc[-1]:.5f}`\n"
-            f"15m EMA{ema_fast}: `{df_15m['ema_fast'].iloc[-1]:.5f}`\n"
-            f"15m EMA{ema_slow}: `{df_15m['ema_slow'].iloc[-1]:.5f}`\n"
-            f"15m SuperTrend: `{st_15m}`\n"
-            f"15m Stoch RSI K: `{df_15m['stoch_rsi_k'].iloc[-1]:.2f}`\n"
-            f"15m Stoch RSI D: `{df_15m['stoch_rsi_d'].iloc[-1]:.2f}`\n"
-            f"1H MACD: `{df_1h['MACD'].iloc[-1]:.5f}`\n"
-            f"1H Signal: `{df_1h['Signal'].iloc[-1]:.5f}`\n"
-            f"1H MACD state: `{macd_state}`\n"
-        )
-        bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode="Markdown")
-    except Exception as e:
-        print(f"Ошибка отправки Telegram: {e}")
-
-
-def send_telegram_alert_signal(cross):
-    try:
-        message = (
-            f"📊 *Trade Signal*\n"
-            f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
-            f"Symbol: *{symbol}*\n"
-            f"1H MACD Cross: `{cross}`\n"
+            f"1h Close: `{df_1h['close'].iloc[-1]:.5f}`\n"
+            f"1h EMA{ema_fast}: `{df_1h['ema_fast'].iloc[-1]:.5f}`\n"
+            f"1h EMA{ema_slow}: `{df_1h['ema_slow'].iloc[-1]:.5f}`\n"
+            f"1h SuperTrend: `{st_1h}`\n"
+            f"1h Stoch RSI K: `{df_1h['stoch_rsi_k'].iloc[-1]:.2f}`\n"
+            f"1h Stoch RSI D: `{df_1h['stoch_rsi_d'].iloc[-1]:.2f}`\n"
+            f"4h EMA{ema_fast}: `{df_4h['ema_fast'].iloc[-1]:.5f}`\n"
+            f"4h EMA{ema_slow}: `{df_4h['ema_slow'].iloc[-1]:.5f}`\n"
         )
         bot.send_message(TELEGRAM_CHAT_ID, message, parse_mode="Markdown")
     except Exception as e:
@@ -698,83 +678,75 @@ def main_loop():
 
     while True:
         try:
-            df_15m = get_historical_data_15m()
-            df_1h = get_historical_data_1h()
+            df_1h = get_data_lower()     # младший TF — вход
+            df_4h = get_data_higher()    # старший TF — фильтр
 
-            if df_15m is None or df_1h is None:
+            if df_1h is None or df_4h is None:
                 time.sleep(5)
                 continue
 
-            if len(df_15m) < 60 or len(df_1h) < 60:
+            min_bars = 60
+            if len(df_1h) < min_bars or len(df_4h) < min_bars:
                 print(
-                    f"Недостаточно данных: 15m={len(df_15m)}, "
-                    f"1H={len(df_1h)}"
+                    f"Недостаточно данных: 1h={len(df_1h)}, "
+                    f"4h={len(df_4h)}"
                 )
                 time.sleep(5)
                 continue
 
-            # --- Индикаторы младшего таймфрейма 15m ---
-            df_15m = add_ema(df_15m, ema_fast, ema_slow)
-            cross_up_15m, cross_down_15m = check_ema_cross(df_15m)
+            # --- Индикаторы младшего таймфрейма 1h ---
+            df_1h = add_ema(df_1h, ema_fast, ema_slow)
+            ema_1h_up, ema_1h_down = get_ema_trend_on_prev_bar(df_1h)
 
-            df_15m["supertrend"] = calculate_supertrend(
-                df_15m["high"],
-                df_15m["low"],
-                df_15m["close"],
+            df_1h["supertrend"] = calculate_supertrend(
+                df_1h["high"],
+                df_1h["low"],
+                df_1h["close"],
                 st_lookback,
                 st_multiplier,
             )
-            st_15m = get_supertrend_direction(df_15m)
+            st_1h = get_supertrend_direction(df_1h)
 
-            df_15m = add_stochastic_rsi(
-                df_15m,
+            df_1h = add_stochastic_rsi(
+                df_1h,
                 stoch_rsi_length,
                 stoch_length,
                 stoch_k_smooth,
                 stoch_d_smooth,
             )
             stoch_long_ok, stoch_short_ok = get_stoch_rsi_entry_signals(
-                df_15m
+                df_1h
             )
 
-            # --- Индикаторы старшего таймфрейма 1h ---
-            df_1h = calculate_macd(df_1h)
-            macd_state = get_macd_state(df_1h)
-            macd_cross_up_1h, macd_cross_down_1h = check_macd_cross(df_1h)
+            # --- Индикаторы старшего таймфрейма 4h ---
+            df_4h = add_ema(df_4h, ema_fast, ema_slow)
+            ema_4h_up, ema_4h_down = get_ema_trend_current(df_4h)
 
-            stoch_k = df_15m["stoch_rsi_k"].iloc[-1]
-            stoch_d = df_15m["stoch_rsi_d"].iloc[-1]
+            # Проверка на NaN в ключевых индикаторах
+            stoch_k = df_1h["stoch_rsi_k"].iloc[-1]
+            stoch_d = df_1h["stoch_rsi_d"].iloc[-1]
+            ema_4h_f = df_4h["ema_fast"].iloc[-1]
+            ema_4h_s = df_4h["ema_slow"].iloc[-1]
             if (
-                st_15m is None
-                or macd_state is None
+                st_1h is None
                 or pd.isna(stoch_k)
                 or pd.isna(stoch_d)
+                or pd.isna(ema_4h_f)
+                or pd.isna(ema_4h_s)
             ):
                 print("Индикаторы содержат NaN, пропуск итерации")
                 time.sleep(5)
                 continue
 
-            if macd_cross_up_1h:
-                send_telegram_alert_signal("MACD CROSS UP")
-            elif macd_cross_down_1h:
-                send_telegram_alert_signal("MACD CROSS DOWN")
-
-            # EMA-тренд — с предыдущего бара 15m
-            ema_trend_up = (
-                df_15m["ema_fast"].iloc[-2] > df_15m["ema_slow"].iloc[-2]
-            )
-            ema_trend_down = (
-                df_15m["ema_fast"].iloc[-2] < df_15m["ema_slow"].iloc[-2]
-            )
-
             # --- Комбинированные сигналы ---
             long_signal, short_signal = build_entry_signals(
-                ema_trend_up,
-                ema_trend_down,
+                ema_1h_up,
+                ema_1h_down,
                 stoch_long_ok,
                 stoch_short_ok,
-                st_15m,
-                macd_state,
+                st_1h,
+                ema_4h_up,
+                ema_4h_down,
             )
 
             # --- Baseline / fresh-signal ---
@@ -836,7 +808,7 @@ def main_loop():
             # ---------- STOP LOSS ----------
             if position is not None and pnl <= stop_loss_pct:
                 stop_loss()
-                send_telegram_alert(df_15m, df_1h, st_15m, macd_state)
+                send_telegram_alert(df_1h, df_4h, st_1h)
 
             # ---------- ВХОД В LONG ----------
             elif (
@@ -848,7 +820,7 @@ def main_loop():
                     close_position("SHORT", amount=pos_amt)  # BUY reduceOnly
                 execute_trade("BUY")
                 status = None
-                send_telegram_alert(df_15m, df_1h, st_15m, macd_state)
+                send_telegram_alert(df_1h, df_4h, st_1h)
 
             # ---------- TAKE PROFIT для LONG ----------
             elif position == "LONG" and status is None and pnl >= 4.0:
@@ -880,7 +852,7 @@ def main_loop():
                     close_position("LONG", amount=pos_amt)  # SELL reduceOnly
                 execute_trade("SELL")
                 status = None
-                send_telegram_alert(df_15m, df_1h, st_15m, macd_state)
+                send_telegram_alert(df_1h, df_4h, st_1h)
 
             # ---------- TAKE PROFIT для SHORT ----------
             elif position == "SHORT" and status is None and pnl >= 4.0:
@@ -902,31 +874,38 @@ def main_loop():
                 position = "SHORT"
                 status = None
 
+            # --- Логирование ---
+            ema_1h_text = (
+                "UP" if ema_1h_up
+                else "DOWN" if ema_1h_down
+                else "FLAT"
+            )
+            ema_4h_text = (
+                "UP" if ema_4h_up
+                else "DOWN" if ema_4h_down
+                else "FLAT"
+            )
             print(f"\n{datetime.now()}")
             print(
                 f"Symbol: {symbol} | Position: {position} | "
                 f"PnL%: {pnl:.2f}"
             )
             print(
-                f"15m SuperTrend: {st_15m} | 1H MACD: {macd_state}"
-            )
-            ema_cross_text = (
-                "UP" if cross_up_15m
-                else "DOWN" if cross_down_15m
-                else "нет"
+                f"1h EMA trend: {ema_1h_text} | "
+                f"1h SuperTrend: {st_1h}"
             )
             print(
-                f"15m EMA cross: {ema_cross_text} | "
-                f"Stoch RSI K={stoch_k:.2f} D={stoch_d:.2f} | "
+                f"1h Stoch RSI K={stoch_k:.2f} D={stoch_d:.2f} | "
                 f"Stoch LONG={stoch_long_ok} SHORT={stoch_short_ok}"
             )
+            print(f"4h EMA trend: {ema_4h_text} (filter)")
             print(
                 f"Signal now: LONG={long_signal} SHORT={short_signal} "
                 f"| NEW: LONG={new_long_transition} "
                 f"SHORT={new_short_transition}"
             )
             print(f"Last traded side (lock): {last_traded_side}")
-            print(f"Last close: {df_15m['close'].iloc[-1]:.5f}")
+            print(f"1h Close: {df_1h['close'].iloc[-1]:.5f}")
 
             time.sleep(5)
 
@@ -943,5 +922,7 @@ if __name__ == "__main__":
         balance = bingx_request("GET", "/openApi/swap/v2/user/balance")
         print("Проверка баланса OK:", balance)
         main_loop()
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"Ошибка инициализации: {e}")
