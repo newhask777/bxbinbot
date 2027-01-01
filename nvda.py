@@ -52,8 +52,8 @@ timeframe_trend = "4h"    # 4H — SuperTrend + MACD
 qty = 0.001                   # контрактов (BingX quantity)
 
 # ========== EMA (1H) ==========
-ema_fast = 20
-ema_slow = 50
+ema_fast = 7
+ema_slow = 20
 
 # ========== SuperTrend (4H) ==========
 st_lookback = 12
