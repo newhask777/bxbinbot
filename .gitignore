@@ -1,3 +1,14 @@
-/venv
+# Python
+__pycache__/
+*.pyc
+venv*/
+venv_pip/
+
+# Секреты и состояние ботов
 .env
+*_state.json
+*_state.json.tmp
 /*.json
+
+# Логи и вспомогательное
+*.log
