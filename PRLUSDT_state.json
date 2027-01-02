@@ -6,7 +6,7 @@
   "tp_stage": 0,
   "last_signal_key": "LONG:2027-01-02T04:00:00",
   "last_closed_side": "LONG",
-  "macd_cross_candles_long": 106,
+  "macd_cross_candles_long": 113,
   "macd_cross_candles_short": 0,
   "macd_bull_prev": true
 }
