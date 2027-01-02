@@ -3,7 +3,7 @@
 BingX trading bot — стратегия адаптирована из Bybit-бота.
 
 Стратегия (идентична Bybit-боту):
-  1H: EMA(20) vs EMA(50)  — направление тренда
+  1H: EMA(7) vs EMA(20)  — направление тренда
   4H: SuperTrend(12, 2.5) — подтверждение тренда
   4H: MACD(12, 26, 9)     — подтверждение импульса
 
@@ -14,6 +14,13 @@ BingX trading bot — стратегия адаптирована из Bybit-б�
 
   Анти-повторный вход: после закрытия позиции по TP/SL
   сигналы в ту же сторону блокируются до появления противоположного сигнала.
+
+  🔒 Защита от ложного входа после перезагрузки:
+     Вход в позицию разрешён только на ВТОРОЙ свече после пересечения MACD на 4H.
+     Это значит, что MACD-пересечение должно подтвердиться на предыдущей свече (индекс -2),
+     а текущая свеча (индекс -1) лишь подтверждает, что пересечение устоялось.
+     При первом запуске бота (после перезагрузки) вход блокируется до появления
+     СВЕЖЕГО пересечения MACD, даже если все индикаторы уже в нужном состоянии.
 
 ⚠️  Ключи и токены ниже взяты из переписки и считаются
     скомпрометированными — ПЕРЕВЫПУСТИТЕ их перед запуском.
@@ -49,7 +56,7 @@ timeframe_entry = "1h"    # 1H — EMA-тренд
 timeframe_trend = "4h"    # 4H — SuperTrend + MACD
 
 # ========== Position size ==========
-qty = 200                   # контрактов (BingX quantity)
+qty = 200             # контрактов (BingX quantity)
 
 # ========== EMA (1H) ==========
 ema_fast = 7
@@ -66,15 +73,21 @@ macd_signal = 9
 
 # ========== TP/SL (% PnL от notional) ==========
 take_profit_pct = 5.0
-stop_loss_pct = -12.0
+stop_loss_pct = -30.0
 
 # ========== State ==========
 position = None
 entry_price = None
 last_closed_side = None
 
+# Отслеживание предыдущего состояния композитного сигнала
 prev_long_signal = False
 prev_short_signal = False
+
+# 🔒 Защита от ложного входа после перезагрузки:
+#    Отслеживаем MACD-пересечение на 4H (было ли оно свежим на предыдущей свече)
+prev_macd_cross_up = False    # было ли пересечение MACD вверх на предыдущей итерации
+prev_macd_cross_down = False  # было ли пересечение MACD вниз на предыдущей итерации
 first_iteration = True
 
 
@@ -368,6 +381,46 @@ def macd_is_bullish(df):
     return bool(df["macd_line"].iloc[-1] > df["macd_signal"].iloc[-1])
 
 
+def macd_crossed_up(df):
+    """
+    🔒 Проверка СВЕЖЕГО пересечения MACD вверх на предыдущей свече (индекс -2).
+    Пересечение считается свежим, если:
+      - На позапрошлой свече (idx -2) MACD линия была <= сигнальной
+      - На предыдущей свече (idx -1) MACD линия стала > сигнальной
+    Это гарантирует, что мы входим только на ВТОРОЙ свече после пересечения,
+    а не на первой и не на старой.
+    """
+    if len(df) < 3:
+        return False
+    prev2_line = df["macd_line"].iloc[-3]   # позапрошлая свеча
+    prev2_sig  = df["macd_signal"].iloc[-3]
+    prev1_line = df["macd_line"].iloc[-2]   # предыдущая свеча
+    prev1_sig  = df["macd_signal"].iloc[-2]
+    if pd.isna(prev2_line) or pd.isna(prev2_sig) or pd.isna(prev1_line) or pd.isna(prev1_sig):
+        return False
+    # Пересечение вверх: было <=, стало >
+    return bool(prev2_line <= prev2_sig and prev1_line > prev1_sig)
+
+
+def macd_crossed_down(df):
+    """
+    🔒 Проверка СВЕЖЕГО пересечения MACD вниз на предыдущей свече (индекс -2).
+    Пересечение считается свежим, если:
+      - На позапрошлой свече (idx -2) MACD линия была >= сигнальной
+      - На предыдущей свече (idx -1) MACD линия стала < сигнальной
+    """
+    if len(df) < 3:
+        return False
+    prev2_line = df["macd_line"].iloc[-3]
+    prev2_sig  = df["macd_signal"].iloc[-3]
+    prev1_line = df["macd_line"].iloc[-2]
+    prev1_sig  = df["macd_signal"].iloc[-2]
+    if pd.isna(prev2_line) or pd.isna(prev2_sig) or pd.isna(prev1_line) or pd.isna(prev1_sig):
+        return False
+    # Пересечение вниз: было >=, стало <
+    return bool(prev2_line >= prev2_sig and prev1_line < prev1_sig)
+
+
 # ╔═══════════════════════════════════════════════════════════╗
 # ║                    TELEGRAM ALERT                        ║
 # ╚═══════════════════════════════════════════════════════════╝
@@ -399,7 +452,9 @@ def send_telegram_alert(df_1h, df_4h):
 # ╚═══════════════════════════════════════════════════════════╝
 def main_loop():
     global position, entry_price
-    global prev_long_signal, prev_short_signal, first_iteration, last_closed_side
+    global prev_long_signal, prev_short_signal
+    global prev_macd_cross_up, prev_macd_cross_down, first_iteration
+    global last_closed_side
 
     # Синхронизация с биржей на старте
     info = get_position_info()
@@ -411,6 +466,8 @@ def main_loop():
 
     prev_long_signal = False
     prev_short_signal = False
+    prev_macd_cross_up = False
+    prev_macd_cross_down = False
     first_iteration = True
     last_closed_side = None
 
@@ -444,23 +501,54 @@ def main_loop():
             df_4h = add_macd(df_4h)
             macd_bull = macd_is_bullish(df_4h)
 
+            # 🔒 Детект СВЕЖЕГО пересечения MACD на предыдущей свече
+            macd_cross_up_now = macd_crossed_up(df_4h)
+            macd_cross_down_now = macd_crossed_down(df_4h)
+
             # ── Композитный сигнал ──
             long_signal = bool(ema_up and st_green and macd_bull)
             short_signal = bool((not ema_up) and (not st_green) and (not macd_bull))
 
-            # ── Детект свежего перехода ──
+            # ── Детект свежего перехода КОМПОЗИТНОГО сигнала ──
             if first_iteration:
                 prev_long_signal = long_signal
                 prev_short_signal = short_signal
+                prev_macd_cross_up = macd_cross_up_now
+                prev_macd_cross_down = macd_cross_down_now
                 new_long_transition = False
                 new_short_transition = False
                 print(f"Startup sync: LONG={long_signal} SHORT={short_signal}")
+                print(f"  MACD cross UP={macd_cross_up_now} DOWN={macd_cross_down_now}")
+                print(f"  🔒 Waiting for FRESH MACD cross (2nd candle after cross) + composite signal transition")
                 first_iteration = False
             else:
                 new_long_transition = long_signal and not prev_long_signal
                 new_short_transition = short_signal and not prev_short_signal
                 prev_long_signal = long_signal
                 prev_short_signal = short_signal
+
+            # 🔒 Дополнительная защита: вход только при СВЕЖЕМ пересечении MACD
+            #    (пересечение должно быть на предыдущей свече, индекс -2)
+            #    и это пересечение должно быть НОВЫМ (не тем же, что на прошлой итерации)
+            fresh_macd_cross_up = macd_cross_up_now and not prev_macd_cross_up
+            fresh_macd_cross_down = macd_cross_down_now and not prev_macd_cross_down
+
+            # Обновляем состояние MACD-пересечений
+            prev_macd_cross_up = macd_cross_up_now
+            prev_macd_cross_down = macd_cross_down_now
+
+            # 🔒 LONG вход только если: свежий переход композитного сигнала + свежее MACD-пересечение вверх
+            long_entry_allowed = new_long_transition and fresh_macd_cross_up
+            # 🔒 SHORT вход только если: свежий переход композитного сигнала + свежее MACD-пересечение вниз
+            short_entry_allowed = new_short_transition and fresh_macd_cross_down
+
+            # Если композитный сигнал новый, но MACD-пересечение не свежее — блокируем
+            if new_long_transition and not fresh_macd_cross_up:
+                print("  → LONG blocked: composite signal is new, but MACD cross is NOT fresh "
+                      "(cross happened too long ago or bot was restarted)")
+            if new_short_transition and not fresh_macd_cross_down:
+                print("  → SHORT blocked: composite signal is new, but MACD cross is NOT fresh "
+                      "(cross happened too long ago or bot was restarted)")
 
             # ── Синхронизация состояния с биржей ──
             info = get_position_info()
@@ -499,7 +587,7 @@ def main_loop():
                 continue
 
             # ═══════════════ LONG ENTRY ═══════════════
-            if position != "LONG" and new_long_transition:
+            if position != "LONG" and long_entry_allowed:
                 if last_closed_side == "LONG":
                     print("  → Signal LONG ignored: last closed was LONG")
                 else:
@@ -510,7 +598,7 @@ def main_loop():
                     send_telegram_alert(df_1h, df_4h)
 
             # ═══════════════ SHORT ENTRY ═══════════════
-            if position != "SHORT" and new_short_transition:
+            if position != "SHORT" and short_entry_allowed:
                 if last_closed_side == "SHORT":
                     print("  → Signal SHORT ignored: last closed was SHORT")
                 else:
@@ -532,8 +620,11 @@ def main_loop():
                   f"MACD: {df_4h['macd_line'].iloc[-1]:.5f} | "
                   f"Signal: {df_4h['macd_signal'].iloc[-1]:.5f} | "
                   f"MACD-bull: {macd_bull}")
+            print(f"MACD cross: UP={macd_cross_up_now} DOWN={macd_cross_down_now} | "
+                  f"Fresh: UP={fresh_macd_cross_up} DOWN={fresh_macd_cross_down}")
             print(f"Composite: LONG={long_signal} SHORT={short_signal} | "
                   f"New: LONG={new_long_transition} SHORT={new_short_transition}")
+            print(f"Entry allowed: LONG={long_entry_allowed} SHORT={short_entry_allowed}")
             print(f"Blocked side (anti-reentry): {last_closed_side}")
 
             time.sleep(5)
@@ -553,6 +644,7 @@ if __name__ == "__main__":
         print(f"  TP=+{take_profit_pct}%  |  SL={stop_loss_pct}%")
         print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
         print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
+        print("  🔒 Anti-false-entry: entry only on 2nd candle after MACD cross")
         print("=" * 60)
         balance = bingx_request("GET", "/openApi/swap/v2/user/balance")
         print("Balance check OK:", balance)

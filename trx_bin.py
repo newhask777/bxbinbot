@@ -8,6 +8,12 @@
   Антиреинтри: после закрытия по TP/SL блокируем сигналы в ту же сторону,
                пока не придёт противоположный сигнал.
 
+  ⚠ ЗАЩИТА ОТ НЕПРАВИЛЬНОГО ВХОДА (restart-safe):
+     Вход в позицию разрешён только на ВТОРОЙ свече после кроссовера MACD 4H.
+     Счётчик свечей сохраняется в state-файл — после перезагрузки бота
+     вход не случится на первой же свече, пока кроссоверу не исполнится ≥ 2 свечей.
+     При обратном кроссовере счётчик сбрасывается.
+
 PnL считается по ROE: unRealizedProfit / margin * 100
   = то же число, что Binance UI показывает как ROI рядом с позицией.
 
@@ -27,7 +33,7 @@ PnL считается по ROE: unRealizedProfit / margin * 100
 import json
 import os
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -83,10 +89,16 @@ macd_fast = 12
 macd_slow = 26
 macd_signal = 9
 
+# --- Защита входа: сколько свечей ждать после кроссовера MACD 4H ---
+# Вход разрешён только на второй свече после кроссовера.
+# 0 = ждать не нужно (войти на 1-й свече).
+# Рекомендуется 2 (вторая свеча после кроссовера).
+macd_crossover_wait_candles = 2
+
 # Take-profit / Stop-loss — В ПРОЦЕНТАХ ROE (зависит от плеча!)
 # При плече 5x: +5% ROE = +1% цены; -12% ROE = -2.4% цены.
 take_profit_pct = 5.0
-stop_loss_pct = -12.0
+stop_loss_pct = -30.0
 
 # Файл состояния
 STATE_FILE = Path(__file__).with_name(f"{symbol}_state.json")
@@ -105,6 +117,18 @@ class BotState:
     last_signal_key: Optional[str] = None   # обработанный сигнал
     last_closed_side: Optional[str] = None  # антиреинтри
 
+    # --- Защита входа по MACD 4H кроссоверу (restart-safe) ---
+    # Число свечей, прошедших с последнего кроссовера MACD.
+    # 0 = кроссовера ещё не было с момента запуска.
+    # Увеличивается на 1 каждую итерацию, пока направление MACD не меняется.
+    # При обратном кроссовере — сбрасывается в 1 (первая свеча нового направления).
+    macd_cross_candles_long: int = 0
+    macd_cross_candles_short: int = 0
+
+    # Направление MACD на предыдущей итерации (для детекта кроссовера)
+    # None = ещё не определено
+    macd_bull_prev: Optional[bool] = None
+
 
 def load_state() -> BotState:
     if not STATE_FILE.exists():
@@ -116,10 +140,25 @@ def load_state() -> BotState:
     lcs = raw.get("last_closed_side")
     if lcs not in (None, "LONG", "SHORT"):
         raise ValueError(f"Некорректный last_closed_side: {lcs!r}")
+    mbp = raw.get("macd_bull_prev")
+    if mbp not in (None, True, False):
+        raise ValueError(f"Некорректный macd_bull_prev: {mbp!r}")
+
+    # Валидация счётчиков
+    ccl = raw.get("macd_cross_candles_long", 0)
+    ccs = raw.get("macd_cross_candles_short", 0)
+    if not isinstance(ccl, int) or ccl < 0:
+        ccl = 0
+    if not isinstance(ccs, int) or ccs < 0:
+        ccs = 0
+
     return BotState(
         side=side,
         last_signal_key=raw.get("last_signal_key"),
         last_closed_side=lcs,
+        macd_cross_candles_long=ccl,
+        macd_cross_candles_short=ccs,
+        macd_bull_prev=mbp,
     )
 
 
@@ -391,6 +430,135 @@ def macd_is_bullish(df: pd.DataFrame) -> bool:
 
 
 # ============================================================
+# --- ЗАЩИТА ВХОДА: СЧЁТЧИК СВЕЧЕЙ ПОСЛЕ КРОССОВЕРА MACD 4H -
+# ============================================================
+def detect_macd_crossover(df_4h: pd.DataFrame) -> tuple:
+    """
+    Определяет кроссовер MACD на ПОСЛЕДНЕМ ЗАКРЫТОМ баре.
+
+    Сравниваются предпоследняя и третья-с-конца свечи (обе закрыты).
+    Если индекс -2 — текущий бар (закрытый), -3 — предыдущий.
+
+    Возвращает (cross_up: bool, cross_down: bool).
+    """
+    if len(df_4h) < 4:
+        return False, False
+
+    prev_line   = df_4h["macd_line"].iloc[-3]
+    prev_signal = df_4h["macd_signal"].iloc[-3]
+    curr_line   = df_4h["macd_line"].iloc[-2]
+    curr_signal = df_4h["macd_signal"].iloc[-2]
+
+    cross_up   = (prev_line <= prev_signal) and (curr_line > curr_signal)
+    cross_down = (prev_line >= prev_signal) and (curr_line < curr_signal)
+    return bool(cross_up), bool(cross_down)
+
+
+def update_macd_crossover_state(state: BotState, df_4h: pd.DataFrame) -> BotState:
+    """
+    Обновляет счётчики свечей после кроссовера MACD 4H.
+
+    Логика:
+      - При КРОССОВЕРЕ ВВЕРХ (медвежий → бычий):
+          * macd_cross_candles_short = 0
+          * macd_cross_candles_long  = 1
+      - При КРОССОВЕРЕ ВНИЗ (бычий → медвежий):
+          * macd_cross_candles_long  = 0
+          * macd_cross_candles_short = 1
+      - Без кроссовера, если MACD bull и был bull:
+          * macd_cross_candles_long  += 1
+      - Без кроссовера, если MACD bear и был bear:
+          * macd_cross_candles_short += 1
+      - Первый запуск (macd_bull_prev is None):
+          * синхронизируемся: ставим счётчик = 0,
+            macd_bull_prev = текущее направление.
+            Вход НЕ произойдёт, потому что candle count = 0.
+
+    Сохраняет состояние после обновления.
+    """
+    macd_bull = macd_is_bullish(df_4h)
+
+    if state.macd_bull_prev is None:
+        # Первый запуск — только синхронизация, без разрешения входа
+        state.macd_bull_prev = macd_bull
+        state.macd_cross_candles_long = 0
+        state.macd_cross_candles_short = 0
+        save_state(state)
+        print(f"MACD crossover guard: INIT sync (macd_bull={macd_bull}). "
+              f"Entry blocked until {macd_crossover_wait_candles} candles after crossover.")
+        return state
+
+    cross_up, cross_down = detect_macd_crossover(df_4h)
+
+    if cross_up:
+        state.macd_cross_candles_long = 1
+        state.macd_cross_candles_short = 0
+        state.macd_bull_prev = True
+        print(f"MACD 4H CROSSOVER ↑ BULLISH (candles_long={state.macd_cross_candles_long})")
+    elif cross_down:
+        state.macd_cross_candles_long = 0
+        state.macd_cross_candles_short = 1
+        state.macd_bull_prev = False
+        print(f"MACD 4H CROSSOVER ↓ BEARISH (candles_short={state.macd_cross_candles_short})")
+    else:
+        # Нет кроссовера — инкрементируем соответствующий счётчик
+        if macd_bull and state.macd_bull_prev:
+            state.macd_cross_candles_long += 1
+        elif macd_bull and not state.macd_bull_prev:
+            # Направление изменилось без детекта кроссовера (редко, но возможно
+            # при пропуске данных). Сбрасываем и синхронизируем.
+            state.macd_cross_candles_long = 1
+            state.macd_cross_candles_short = 0
+            state.macd_bull_prev = True
+            print("MACD 4H: direction flipped to BULLISH (gap detected), reset counters")
+        elif not macd_bull and not state.macd_bull_prev:
+            state.macd_cross_candles_short += 1
+        elif not macd_bull and state.macd_bull_prev:
+            state.macd_cross_candles_long = 0
+            state.macd_cross_candles_short = 1
+            state.macd_bull_prev = False
+            print("MACD 4H: direction flipped to BEARISH (gap detected), reset counters")
+
+    # Не даём счётчикам расти бесконечно
+    MAX_CANDLES = 1000
+    if state.macd_cross_candles_long > MAX_CANDLES:
+        state.macd_cross_candles_long = MAX_CANDLES
+    if state.macd_cross_candles_short > MAX_CANDLES:
+        state.macd_cross_candles_short = MAX_CANDLES
+
+    save_state(state)
+    return state
+
+
+def macd_entry_allowed(state: BotState, signal_side: str) -> bool:
+    """
+    Проверяет, можно ли входить в сигнал с учётом защиты по кроссоверу MACD 4H.
+
+    Вход разрешён, только если с момента последнего кроссовера MACD
+    в нужную сторону прошло ≥ macd_crossover_wait_candles свечей.
+
+    Если macd_bull_prev ещё None (первый запуск) — вход ЗАПРЕЩЁН.
+    """
+    if state.macd_bull_prev is None:
+        return False
+
+    if signal_side == "LONG":
+        allowed = state.macd_cross_candles_long >= macd_crossover_wait_candles
+        if not allowed:
+            print(f"  ⛔ LONG entry BLOCKED by MACD crossover guard: "
+                  f"candles_long={state.macd_cross_candles_long} "
+                  f"(need ≥ {macd_crossover_wait_candles})")
+        return allowed
+    else:
+        allowed = state.macd_cross_candles_short >= macd_crossover_wait_candles
+        if not allowed:
+            print(f"  ⛔ SHORT entry BLOCKED by MACD crossover guard: "
+                  f"candles_short={state.macd_cross_candles_short} "
+                  f"(need ≥ {macd_crossover_wait_candles})")
+        return allowed
+
+
+# ============================================================
 # ---------- КЛЮЧ СИГНАЛА (защита от повторов) --------------
 # ============================================================
 def make_signal_key(df_4h: pd.DataFrame, side: str) -> str:
@@ -410,6 +578,11 @@ def send_telegram_alert(df_1h, df_4h, event=None, state=None,
         )
         if state is not None:
             msg += f"Position: `{state.side}`\n"
+            if state.macd_bull_prev is not None:
+                guard_long = state.macd_cross_candles_long
+                guard_short = state.macd_cross_candles_short
+                msg += (f"MACD guard: LONG={guard_long}/{macd_crossover_wait_candles} "
+                        f"SHORT={guard_short}/{macd_crossover_wait_candles}\n")
         msg += f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
         if pnl_roe is not None:
             msg += f"ROE: `{pnl_roe:.2f}%`\n"
@@ -441,6 +614,10 @@ def main_loop():
     print(f"Initial exchange position: {snapshot['side']} {snapshot['amount']}")
     print(f"Loaded state: side={state.side} last_signal_key={state.last_signal_key} "
           f"last_closed_side={state.last_closed_side}")
+    print(f"MACD crossover guard: macd_bull_prev={state.macd_bull_prev} "
+          f"candles_long={state.macd_cross_candles_long} "
+          f"candles_short={state.macd_cross_candles_short} "
+          f"wait_candles={macd_crossover_wait_candles}")
 
     if snapshot["side"] is None and state.side is not None:
         print(f"Reconcile: позиции нет на бирже, сбрасываю side={state.side}")
@@ -473,6 +650,9 @@ def main_loop():
 
             df_4h = add_macd(df_4h)
             macd_bull = macd_is_bullish(df_4h)
+
+            # ── ОБНОВЛЕНИЕ ЗАЩИТЫ ПО КРОССОВЕРУ MACD 4H ──
+            state = update_macd_crossover_state(state, df_4h)
 
             # ── Композитный сигнал (по закрытым свечам) ──
             long_signal = ema_up and st_green and macd_bull
@@ -553,6 +733,9 @@ def main_loop():
                 elif state.last_closed_side == signal_side:
                     print(f"  → Сигнал {signal_key} заблокирован антиреинтри "
                           f"(последним закрыт {state.last_closed_side})")
+                elif not macd_entry_allowed(state, signal_side):
+                    print(f"  → Сигнал {signal_key} заблокирован защитой MACD кроссовера "
+                          f"(нужно ≥ {macd_crossover_wait_candles} свечей после кроссовера)")
                 else:
                     # Закрыть противоположную позицию, если есть
                     if exch_side is not None:
@@ -578,6 +761,8 @@ def main_loop():
                         order = place_market_order(entry_side, qty)
                         executed = _executed_qty(order, qty)
                         print(f"{datetime.now()} - {signal_side} ENTRY: {executed}")
+                        print(f"  ✅ MACD guard: candles={state.macd_cross_candles_long if signal_side == 'LONG' else state.macd_cross_candles_short} "
+                              f"(need ≥ {macd_crossover_wait_candles})")
                         state.side = signal_side
                         state.last_closed_side = None
                         save_state(state)
@@ -600,6 +785,9 @@ def main_loop():
                   f"entry={snapshot['entry']:.5f} mark={snapshot['mark']:.5f}")
             print(f"State: side={state.side} last_signal_key={state.last_signal_key} "
                   f"anti-reentry={state.last_closed_side}")
+            print(f"MACD guard: bull_prev={state.macd_bull_prev} "
+                  f"candles_LONG={state.macd_cross_candles_long}/{macd_crossover_wait_candles} "
+                  f"candles_SHORT={state.macd_cross_candles_short}/{macd_crossover_wait_candles}")
             print(f"1H Close: {df_1h['close'].iloc[-1]:.5f} | "
                   f"EMA{ema_fast}: {df_1h['ema_fast'].iloc[-1]:.5f} | "
                   f"EMA{ema_slow}: {df_1h['ema_slow'].iloc[-1]:.5f} | "
@@ -628,6 +816,7 @@ if __name__ == "__main__":
         print(f"  TP=+{take_profit_pct}% ROE  |  SL={stop_loss_pct}% ROE")
         print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
         print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
+        print(f"  MACD guard: {macd_crossover_wait_candles} candles after crossover")
         print("=" * 60)
         print("Testing connection...")
         client.futures_account()
