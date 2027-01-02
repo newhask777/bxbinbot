@@ -1,5 +1,12 @@
 {
   "side": null,
+  "entry_price": 0.0,
+  "orig_qty": 0.0,
+  "current_qty": 0.0,
+  "tp_stage": 0,
   "last_signal_key": "LONG:2027-01-01T16:00:00",
-  "last_closed_side": "LONG"
+  "last_closed_side": "LONG",
+  "macd_cross_candles_long": 0,
+  "macd_cross_candles_short": 85,
+  "macd_bull_prev": false
 }

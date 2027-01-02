@@ -1,39 +1,50 @@
 """
-Стратегия v2 — Binance USDⓈ-M Futures.
+Бот ATOMUSDT — Binance USDⓈ-M Futures (стратегия v3).
+Версия с частичными тейк-профитами и трейлинг-стопом.
 
 Логика:
-  LONG :  1H EMA20 > EMA50  AND  4H SuperTrend GREEN  AND  4H MACD line > signal
-  SHORT:  1H EMA20 < EMA50  AND  4H SuperTrend RED    AND  4H MACD line < signal
-  TP: +5.0% ROE (full close)   |   SL: -12.0% ROE
-  Антиреинтри: после закрытия по TP/SL блокируем сигналы в ту же сторону,
+  LONG :  1H EMA7 > EMA20  AND  4H SuperTrend GREEN  AND  4H MACD line > signal
+  SHORT:  1H EMA7 < EMA20  AND  4H SuperTrend RED    AND  4H MACD line < signal
+
+  Частичные TP:
+    TP1: +5% ROE → закрыть 60% позиции
+    TP2: +10% ROE → закрыть 30% от исходного
+    TP3: +15% ROE → закрыть остаток (10%)
+
+  Трейлинг SL:
+    До TP1: фиксированный SL = -12% ROE
+    После TP1: SL подтягивается к безубытку (0% ROE)
+    После TP2: SL подтягивается к уровню TP1 (+5% ROE)
+
+  Антиреинтри: после закрытия по SL блокируем сигналы в ту же сторону,
                пока не придёт противоположный сигнал.
 
-  ⚠ ЗАЩИТА ОТ НЕПРАВИЛЬНОГО ВХОДА (restart-safe):
-     Вход в позицию разрешён только на ВТОРОЙ свече после кроссовера MACD 4H.
-     Счётчик свечей сохраняется в state-файл — после перезагрузки бота
-     вход не случится на первой же свече, пока кроссоверу не исполнится ≥ 2 свечей.
-     При обратном кроссовере счётчик сбрасывается.
+  MACD guard: вход только на ≥2 свече после кроссовера MACD 4H.
+              Состояние сохраняется в JSON — restart-safe.
+
+  Управление позицией реализовано ЛОКАЛЬНО (не через exchange-ордера TP/SL).
+  Бот сам отслеживает ROE и выставляет рыночный reduceOnly ордер
+  при достижении порогов.
 
 PnL считается по ROE: unRealizedProfit / margin * 100
-  = то же число, что Binance UI показывает как ROI рядом с позицией.
 
 Ключи ТОЛЬКО из переменных окружения:
   BINANCE_API_KEY, BINANCE_API_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
-Пример systemd unit (pepe_bin.service):
+Пример systemd unit (atom_bin.service):
   [Service]
   Environment="BINANCE_API_KEY=..."
   Environment="BINANCE_API_SECRET=..."
   Environment="TELEGRAM_BOT_TOKEN=..."
   Environment="TELEGRAM_CHAT_ID=..."
-  ExecStart=/usr/bin/python3 /path/to/strategy.py
+  ExecStart=/usr/bin/python3 /path/to/atom_bot.py
   Restart=always
 """
 
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -61,6 +72,7 @@ API_SECRET = 'I5ilqdj2hRBDIQaDlNrbEeooAjm8xZMWAejexKpVL9MP0KIp2N4JacRrTWE0rTAU'
 # Telegram api tokens
 TELEGRAM_BOT_TOKEN = '8968569374:AAGW76iTBj-dcA6hmQ3EgkO5pwbExNAuijA'
 TELEGRAM_CHAT_ID = '5650732610'
+
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 client = Client(API_KEY, API_SECRET)
 
@@ -68,13 +80,13 @@ client = Client(API_KEY, API_SECRET)
 # ============================================================
 # ---------- КОНФИГ СТРАТЕГИИ -------------------------------
 # ============================================================
-symbol = "DASHUSDT"          # Binance USDⓈ-M futures
+symbol = "DASHUSDT"
 timeframe_entry = "1h"
 timeframe_trend = "4h"
 
-# Размер позиции в базовом активе (контрактах).
-# NEARUSDT: 1 контракт = 1 NEAR, stepSize = 1, minQty = 1.
-qty = 1
+# Размер позиции: фиксированный нотионал в USDT
+# Бот сам посчитает количество контрактов = position_usdt / mark_price
+POSITION_USDT = 10.0  # USDT
 
 # EMA (1H)
 ema_fast = 7
@@ -89,16 +101,22 @@ macd_fast = 12
 macd_slow = 26
 macd_signal = 9
 
-# --- Защита входа: сколько свечей ждать после кроссовера MACD 4H ---
-# Вход разрешён только на второй свече после кроссовера.
-# 0 = ждать не нужно (войти на 1-й свече).
-# Рекомендуется 2 (вторая свеча после кроссовера).
-macd_crossover_wait_candles = 2
+# --- Частичные TP (в % ROE) ---
+tp1_roe = 5.0    # +5% ROE → закрыть 60%
+tp2_roe = 10.0   # +10% ROE → закрыть 30% от исходного
+tp3_roe = 15.0   # +15% ROE → закрыть остаток
 
-# Take-profit / Stop-loss — В ПРОЦЕНТАХ ROE (зависит от плеча!)
-# При плече 5x: +5% ROE = +1% цены; -12% ROE = -2.4% цены.
-take_profit_pct = 5.0
-stop_loss_pct = -30.0
+# Доли закрытия
+tp1_portion = 0.60
+tp2_portion_of_original = 0.30
+
+# --- Stop-loss ---
+initial_sl_roe = -12.0         # до TP1
+breakeven_sl_roe = 0.0         # после TP1
+tp1_sl_roe = tp1_roe           # после TP2 → SL на уровне TP1
+
+# --- MACD crossover guard ---
+macd_crossover_wait_candles = 2
 
 # Файл состояния
 STATE_FILE = Path(__file__).with_name(f"{symbol}_state.json")
@@ -113,20 +131,20 @@ _min_qty: Optional[float] = None
 # ============================================================
 @dataclass
 class BotState:
+    # --- Позиция ---
     side: Optional[str] = None              # None | "LONG" | "SHORT"
-    last_signal_key: Optional[str] = None   # обработанный сигнал
-    last_closed_side: Optional[str] = None  # антиреинтри
+    entry_price: float = 0.0
+    orig_qty: float = 0.0                   # исходный размер при входе
+    current_qty: float = 0.0                # текущий остаток
+    tp_stage: int = 0                       # 0/1/2 — сколько TP уже сработало
 
-    # --- Защита входа по MACD 4H кроссоверу (restart-safe) ---
-    # Число свечей, прошедших с последнего кроссовера MACD.
-    # 0 = кроссовера ещё не было с момента запуска.
-    # Увеличивается на 1 каждую итерацию, пока направление MACD не меняется.
-    # При обратном кроссовере — сбрасывается в 1 (первая свеча нового направления).
+    # --- Сигналы и антиреинтри ---
+    last_signal_key: Optional[str] = None
+    last_closed_side: Optional[str] = None
+
+    # --- MACD crossover guard ---
     macd_cross_candles_long: int = 0
     macd_cross_candles_short: int = 0
-
-    # Направление MACD на предыдущей итерации (для детекта кроссовера)
-    # None = ещё не определено
     macd_bull_prev: Optional[bool] = None
 
 
@@ -134,37 +152,51 @@ def load_state() -> BotState:
     if not STATE_FILE.exists():
         return BotState()
     raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+
     side = raw.get("side")
     if side not in (None, "LONG", "SHORT"):
-        raise ValueError(f"Некорректный side в {STATE_FILE}: {side!r}")
+        raise ValueError(f"Некорректный side: {side!r}")
+
     lcs = raw.get("last_closed_side")
     if lcs not in (None, "LONG", "SHORT"):
         raise ValueError(f"Некорректный last_closed_side: {lcs!r}")
+
     mbp = raw.get("macd_bull_prev")
     if mbp not in (None, True, False):
         raise ValueError(f"Некорректный macd_bull_prev: {mbp!r}")
 
-    # Валидация счётчиков
-    ccl = raw.get("macd_cross_candles_long", 0)
-    ccs = raw.get("macd_cross_candles_short", 0)
-    if not isinstance(ccl, int) or ccl < 0:
-        ccl = 0
-    if not isinstance(ccs, int) or ccs < 0:
-        ccs = 0
-
     return BotState(
         side=side,
+        entry_price=float(raw.get("entry_price", 0)),
+        orig_qty=float(raw.get("orig_qty", 0)),
+        current_qty=float(raw.get("current_qty", 0)),
+        tp_stage=int(raw.get("tp_stage", 0)),
         last_signal_key=raw.get("last_signal_key"),
         last_closed_side=lcs,
-        macd_cross_candles_long=ccl,
-        macd_cross_candles_short=ccs,
+        macd_cross_candles_long=int(raw.get("macd_cross_candles_long", 0)),
+        macd_cross_candles_short=int(raw.get("macd_cross_candles_short", 0)),
         macd_bull_prev=mbp,
     )
 
 
+def _json_default(o):
+    """Fallback для JSON: numpy-скаляры → нативные Python-типы."""
+    if isinstance(o, np.bool_):
+        return bool(o)
+    if isinstance(o, np.integer):
+        return int(o)
+    if isinstance(o, np.floating):
+        return float(o)
+    raise TypeError(f"Object of type {o.__class__.__name__} is not JSON serializable")
+
+
 def save_state(state: BotState) -> None:
     tmp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
-    tmp.write_text(json.dumps(asdict(state), ensure_ascii=False, indent=2),
+    d = asdict(state)
+    # Конвертируем numpy.bool_ → Python bool для JSON
+    if d.get("macd_bull_prev") is not None:
+        d["macd_bull_prev"] = bool(d["macd_bull_prev"])
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2, default=_json_default),
                    encoding="utf-8")
     os.replace(tmp, STATE_FILE)
 
@@ -197,13 +229,9 @@ def get_kline(interval: str, limit: int = 200) -> Optional[pd.DataFrame]:
 def get_position_snapshot() -> dict:
     """
     Возвращает данные позиции с биржи.
-
-    pnl       — ROE% = unRealizedProfit / margin * 100
-                (совпадает с Binance UI «ROI»). Используется для TP/SL.
-    pnl_price — % изменения цены от входа (справочно, leverage-agnostic).
+    pnl — ROE% = unRealizedProfit / margin * 100.
     """
     positions = client.futures_position_information(symbol=symbol)
-
     for pos in positions:
         if pos.get("symbol") != symbol:
             continue
@@ -211,15 +239,14 @@ def get_position_snapshot() -> dict:
         if amt == 0:
             continue
 
-        entry        = float(pos.get("entryPrice", 0) or 0)
-        mark         = float(pos.get("markPrice", 0) or 0)
-        unrealized   = float(pos.get("unRealizedProfit", 0) or 0)
-        notional     = abs(float(pos.get("notional", 0) or 0))
-        leverage     = float(pos.get("leverage", 1) or 1)
-        init_margin  = float(pos.get("initialMargin", 0) or 0)
-        iso_margin   = float(pos.get("isolatedMargin", 0) or 0)
+        entry = float(pos.get("entryPrice", 0) or 0)
+        mark = float(pos.get("markPrice", 0) or 0)
+        unrealized = float(pos.get("unRealizedProfit", 0) or 0)
+        notional = abs(float(pos.get("notional", 0) or 0))
+        leverage = float(pos.get("leverage", 1) or 1)
+        init_margin = float(pos.get("initialMargin", 0) or 0)
+        iso_margin = float(pos.get("isolatedMargin", 0) or 0)
 
-        # Маржа: isolated → initialMargin → fallback notional/leverage
         if iso_margin > 0:
             margin = iso_margin
         elif init_margin > 0:
@@ -227,10 +254,8 @@ def get_position_snapshot() -> dict:
         else:
             margin = notional / leverage if leverage > 0 else 0.0
 
-        # ROE% — то, что нужно для TP/SL
         pnl_roe = (unrealized / margin * 100.0) if margin > 0 else 0.0
 
-        # % изменения цены — справочно
         if entry > 0 and mark > 0:
             pnl_price = ((mark - entry) / entry * 100.0) if amt > 0 \
                         else ((entry - mark) / entry * 100.0)
@@ -238,16 +263,16 @@ def get_position_snapshot() -> dict:
             pnl_price = 0.0
 
         return {
-            "side":       "LONG" if amt > 0 else "SHORT",
-            "amount":     abs(amt),
-            "entry":      entry,
-            "mark":       mark,
-            "leverage":   leverage,
-            "margin":     margin,
+            "side": "LONG" if amt > 0 else "SHORT",
+            "amount": abs(amt),
+            "entry": entry,
+            "mark": mark,
+            "leverage": leverage,
+            "margin": margin,
             "unrealized": unrealized,
-            "notional":   notional,
-            "pnl":        pnl_roe,
-            "pnl_price":  pnl_price,
+            "notional": notional,
+            "pnl": pnl_roe,
+            "pnl_price": pnl_price,
         }
 
     return {
@@ -261,11 +286,6 @@ def get_position_snapshot() -> dict:
 # ---------- ИСПОЛНЕНИЕ СДЕЛОК ------------------------------
 # ============================================================
 def setup_symbol_filters() -> None:
-    """
-    Загружает stepSize и minQty для символа.
-    Ищет LOT_SIZE, при отсутствии — MARKET_LOT_SIZE.
-    При неверном имени символа выводит похожие (например, для PEPE — 1000PEPEUSDT).
-    """
     global _step_size, _min_qty
     info = client.futures_exchange_info()
     symbols = info.get("symbols", [])
@@ -275,16 +295,9 @@ def setup_symbol_filters() -> None:
         if s.get("symbol") == symbol:
             target = s
             break
-
     if target is None:
-        base = symbol.replace("USDT", "")
-        similar = sorted(s["symbol"] for s in symbols if base and base in s["symbol"])
-        raise RuntimeError(
-            f"Символ {symbol} не найден в USDⓈ-M Futures Binance. "
-            f"Похожие: {similar[:20]}"
-        )
+        raise RuntimeError(f"Символ {symbol} не найден в USDⓈ-M Futures Binance.")
 
-    # Приоритет: LOT_SIZE → MARKET_LOT_SIZE
     chosen = None
     for f in target.get("filters", []):
         if f.get("filterType") == "LOT_SIZE":
@@ -296,12 +309,11 @@ def setup_symbol_filters() -> None:
                 chosen = f
                 break
     if chosen is None:
-        raise RuntimeError(f"У {symbol} нет ни LOT_SIZE, ни MARKET_LOT_SIZE")
+        raise RuntimeError(f"У {symbol} нет LOT_SIZE/MARKET_LOT_SIZE")
 
     _step_size = float(chosen["stepSize"])
     _min_qty = float(chosen["minQty"])
-    print(f"Filters {symbol}: type={chosen['filterType']} "
-          f"stepSize={_step_size}, minQty={_min_qty}")
+    print(f"Filters {symbol}: stepSize={_step_size}, minQty={_min_qty}")
 
 
 def _round_down(quantity: float) -> Decimal:
@@ -315,7 +327,7 @@ def place_market_order(order_side: str, quantity: float,
     if q <= 0:
         raise ValueError(f"Quantity {quantity} округляется в 0 (stepSize={_step_size})")
     if not reduce_only and q < Decimal(str(_min_qty)):
-        raise ValueError(f"Quantity {q} меньше minQty={_min_qty} для {symbol}")
+        raise ValueError(f"Quantity {q} < minQty={_min_qty}")
 
     params = {
         "symbol": symbol,
@@ -346,8 +358,7 @@ def add_ema(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def ema_trend_is_up(df: pd.DataFrame) -> bool:
-    """EMA20 > EMA50 на последней ЗАКРЫТОЙ 1H-свече."""
-    return df["ema_fast"].iloc[-2] > df["ema_slow"].iloc[-2]
+    return bool(df["ema_fast"].iloc[-2] > df["ema_slow"].iloc[-2])
 
 
 def calculate_supertrend(high, low, close,
@@ -412,7 +423,7 @@ def calculate_supertrend(high, low, close,
 
 def supertrend_is_green(df: pd.DataFrame) -> bool:
     """close > supertrend на последней ЗАКРЫТОЙ 4H-свече."""
-    return df["close"].iloc[-2] > df["supertrend"].iloc[-2]
+    return bool(df["close"].iloc[-2] > df["supertrend"].iloc[-2])
 
 
 def add_macd(df: pd.DataFrame) -> pd.DataFrame:
@@ -426,65 +437,33 @@ def add_macd(df: pd.DataFrame) -> pd.DataFrame:
 
 def macd_is_bullish(df: pd.DataFrame) -> bool:
     """MACD line > signal на последней ЗАКРЫТОЙ 4H-свече."""
-    return df["macd_line"].iloc[-2] > df["macd_signal"].iloc[-2]
+    return bool(df["macd_line"].iloc[-2] > df["macd_signal"].iloc[-2])
 
 
 # ============================================================
 # --- ЗАЩИТА ВХОДА: СЧЁТЧИК СВЕЧЕЙ ПОСЛЕ КРОССОВЕРА MACD 4H -
 # ============================================================
 def detect_macd_crossover(df_4h: pd.DataFrame) -> tuple:
-    """
-    Определяет кроссовер MACD на ПОСЛЕДНЕМ ЗАКРЫТОМ баре.
-
-    Сравниваются предпоследняя и третья-с-конца свечи (обе закрыты).
-    Если индекс -2 — текущий бар (закрытый), -3 — предыдущий.
-
-    Возвращает (cross_up: bool, cross_down: bool).
-    """
     if len(df_4h) < 4:
         return False, False
-
-    prev_line   = df_4h["macd_line"].iloc[-3]
+    prev_line = df_4h["macd_line"].iloc[-3]
     prev_signal = df_4h["macd_signal"].iloc[-3]
-    curr_line   = df_4h["macd_line"].iloc[-2]
+    curr_line = df_4h["macd_line"].iloc[-2]
     curr_signal = df_4h["macd_signal"].iloc[-2]
-
-    cross_up   = (prev_line <= prev_signal) and (curr_line > curr_signal)
+    cross_up = (prev_line <= prev_signal) and (curr_line > curr_signal)
     cross_down = (prev_line >= prev_signal) and (curr_line < curr_signal)
     return bool(cross_up), bool(cross_down)
 
 
 def update_macd_crossover_state(state: BotState, df_4h: pd.DataFrame) -> BotState:
-    """
-    Обновляет счётчики свечей после кроссовера MACD 4H.
-
-    Логика:
-      - При КРОССОВЕРЕ ВВЕРХ (медвежий → бычий):
-          * macd_cross_candles_short = 0
-          * macd_cross_candles_long  = 1
-      - При КРОССОВЕРЕ ВНИЗ (бычий → медвежий):
-          * macd_cross_candles_long  = 0
-          * macd_cross_candles_short = 1
-      - Без кроссовера, если MACD bull и был bull:
-          * macd_cross_candles_long  += 1
-      - Без кроссовера, если MACD bear и был bear:
-          * macd_cross_candles_short += 1
-      - Первый запуск (macd_bull_prev is None):
-          * синхронизируемся: ставим счётчик = 0,
-            macd_bull_prev = текущее направление.
-            Вход НЕ произойдёт, потому что candle count = 0.
-
-    Сохраняет состояние после обновления.
-    """
     macd_bull = macd_is_bullish(df_4h)
 
     if state.macd_bull_prev is None:
-        # Первый запуск — только синхронизация, без разрешения входа
         state.macd_bull_prev = macd_bull
         state.macd_cross_candles_long = 0
         state.macd_cross_candles_short = 0
         save_state(state)
-        print(f"MACD crossover guard: INIT sync (macd_bull={macd_bull}). "
+        print(f"MACD guard: INIT sync (macd_bull={macd_bull}). "
               f"Entry blocked until {macd_crossover_wait_candles} candles after crossover.")
         return state
 
@@ -494,110 +473,117 @@ def update_macd_crossover_state(state: BotState, df_4h: pd.DataFrame) -> BotStat
         state.macd_cross_candles_long = 1
         state.macd_cross_candles_short = 0
         state.macd_bull_prev = True
-        print(f"MACD 4H CROSSOVER ↑ BULLISH (candles_long={state.macd_cross_candles_long})")
+        print(f"MACD 4H CROSSOVER ↑ BULLISH (candles_long=1)")
     elif cross_down:
         state.macd_cross_candles_long = 0
         state.macd_cross_candles_short = 1
         state.macd_bull_prev = False
-        print(f"MACD 4H CROSSOVER ↓ BEARISH (candles_short={state.macd_cross_candles_short})")
+        print(f"MACD 4H CROSSOVER ↓ BEARISH (candles_short=1)")
     else:
-        # Нет кроссовера — инкрементируем соответствующий счётчик
         if macd_bull and state.macd_bull_prev:
             state.macd_cross_candles_long += 1
         elif macd_bull and not state.macd_bull_prev:
-            # Направление изменилось без детекта кроссовера (редко, но возможно
-            # при пропуске данных). Сбрасываем и синхронизируем.
             state.macd_cross_candles_long = 1
             state.macd_cross_candles_short = 0
             state.macd_bull_prev = True
-            print("MACD 4H: direction flipped to BULLISH (gap detected), reset counters")
         elif not macd_bull and not state.macd_bull_prev:
             state.macd_cross_candles_short += 1
         elif not macd_bull and state.macd_bull_prev:
             state.macd_cross_candles_long = 0
             state.macd_cross_candles_short = 1
             state.macd_bull_prev = False
-            print("MACD 4H: direction flipped to BEARISH (gap detected), reset counters")
 
-    # Не даём счётчикам расти бесконечно
     MAX_CANDLES = 1000
-    if state.macd_cross_candles_long > MAX_CANDLES:
-        state.macd_cross_candles_long = MAX_CANDLES
-    if state.macd_cross_candles_short > MAX_CANDLES:
-        state.macd_cross_candles_short = MAX_CANDLES
+    state.macd_cross_candles_long = min(state.macd_cross_candles_long, MAX_CANDLES)
+    state.macd_cross_candles_short = min(state.macd_cross_candles_short, MAX_CANDLES)
 
     save_state(state)
     return state
 
 
 def macd_entry_allowed(state: BotState, signal_side: str) -> bool:
-    """
-    Проверяет, можно ли входить в сигнал с учётом защиты по кроссоверу MACD 4H.
-
-    Вход разрешён, только если с момента последнего кроссовера MACD
-    в нужную сторону прошло ≥ macd_crossover_wait_candles свечей.
-
-    Если macd_bull_prev ещё None (первый запуск) — вход ЗАПРЕЩЁН.
-    """
     if state.macd_bull_prev is None:
         return False
-
     if signal_side == "LONG":
         allowed = state.macd_cross_candles_long >= macd_crossover_wait_candles
         if not allowed:
-            print(f"  ⛔ LONG entry BLOCKED by MACD crossover guard: "
-                  f"candles_long={state.macd_cross_candles_long} "
+            print(f"  ⛔ LONG BLOCKED: candles_long={state.macd_cross_candles_long} "
                   f"(need ≥ {macd_crossover_wait_candles})")
         return allowed
     else:
         allowed = state.macd_cross_candles_short >= macd_crossover_wait_candles
         if not allowed:
-            print(f"  ⛔ SHORT entry BLOCKED by MACD crossover guard: "
-                  f"candles_short={state.macd_cross_candles_short} "
+            print(f"  ⛔ SHORT BLOCKED: candles_short={state.macd_cross_candles_short} "
                   f"(need ≥ {macd_crossover_wait_candles})")
         return allowed
 
 
 # ============================================================
-# ---------- КЛЮЧ СИГНАЛА (защита от повторов) --------------
+# ---------- КЛЮЧ СИГНАЛА ----------------------------------
 # ============================================================
 def make_signal_key(df_4h: pd.DataFrame, side: str) -> str:
     return f"{side}:{df_4h['timestamp'].iloc[-2].isoformat()}"
 
 
 # ============================================================
+# ---------- ВЫЧИСЛЕНИЕ ROE И SL ПОРОГА --------------------
+# ============================================================
+def get_effective_sl(tp_stage: int) -> float:
+    """Возвращает текущий порог SL в зависимости от стадии TP."""
+    if tp_stage >= 2:
+        return tp1_sl_roe       # +5%
+    elif tp_stage >= 1:
+        return breakeven_sl_roe  # 0%
+    else:
+        return initial_sl_roe    # -12%
+
+
+# ============================================================
 # ---------- TELEGRAM --------------------------------------
 # ============================================================
 def send_telegram_alert(df_1h, df_4h, event=None, state=None,
-                        pnl_roe=None, pnl_price=None):
+                        pnl_roe=None, pnl_price=None, extra=""):
     try:
         msg = (
-            f"📊 *Trade Signal v2 (Binance)*\n"
+            f"🤖 *ATOM Bot v3*\n"
             f"Time: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`\n"
             f"Symbol: *{symbol}*\n"
         )
-        if state is not None:
-            msg += f"Position: `{state.side}`\n"
-            if state.macd_bull_prev is not None:
-                guard_long = state.macd_cross_candles_long
-                guard_short = state.macd_cross_candles_short
-                msg += (f"MACD guard: LONG={guard_long}/{macd_crossover_wait_candles} "
-                        f"SHORT={guard_short}/{macd_crossover_wait_candles}\n")
+        if state is not None and state.side is not None:
+            msg += (f"Position: `{state.side}` "
+                    f"(stage {state.tp_stage}/3, "
+                    f"qty {state.current_qty:.4f}/{state.orig_qty:.4f})\n"
+                    f"Entry: `{state.entry_price:.5f}`\n"
+                    f"SL: `{get_effective_sl(state.tp_stage):+.1f}% ROE`\n")
+        elif state is not None:
+            msg += f"Position: `FLAT`\n"
+
+        if state is not None and state.macd_bull_prev is not None:
+            msg += (f"MACD guard: L={state.macd_cross_candles_long}/"
+                    f"{macd_crossover_wait_candles} "
+                    f"S={state.macd_cross_candles_short}/"
+                    f"{macd_crossover_wait_candles}\n")
+
         msg += f"Price: `{df_1h['close'].iloc[-1]:.5f}`\n"
         if pnl_roe is not None:
             msg += f"ROE: `{pnl_roe:.2f}%`\n"
         if pnl_price is not None:
             msg += f"Price move: `{pnl_price:.2f}%`\n"
+
+        st_text = "GREEN" if supertrend_is_green(df_4h) else "RED"
         msg += (
             f"1H EMA{ema_fast}: `{df_1h['ema_fast'].iloc[-1]:.5f}`\n"
             f"1H EMA{ema_slow}: `{df_1h['ema_slow'].iloc[-1]:.5f}`\n"
-            f"4H SuperTrend: `{'GREEN' if supertrend_is_green(df_4h) else 'RED'}`\n"
-            f"4H MACD line: `{df_4h['macd_line'].iloc[-1]:.5f}`\n"
-            f"4H MACD signal: `{df_4h['macd_signal'].iloc[-1]:.5f}`\n"
-            f"TP: +{take_profit_pct}% ROE | SL: {stop_loss_pct}% ROE\n"
+            f"4H ST: `{st_text}`\n"
+            f"4H MACD: `{df_4h['macd_line'].iloc[-1]:.5f}` / "
+            f"`{df_4h['macd_signal'].iloc[-1]:.5f}`\n"
+            f"TP: +{tp1_roe}%(60%) / +{tp2_roe}%(30%) / +{tp3_roe}%(10%)\n"
+            f"SL: {initial_sl_roe}% → BE → +{tp1_roe}%\n"
         )
         if event:
             msg += f"Event: `{event}`\n"
+        if extra:
+            msg += extra
         bot.send_message(TELEGRAM_CHAT_ID, msg, parse_mode="Markdown")
     except Exception as e:
         print(f"Telegram send error: {e}")
@@ -612,21 +598,36 @@ def main_loop():
 
     snapshot = get_position_snapshot()
     print(f"Initial exchange position: {snapshot['side']} {snapshot['amount']}")
-    print(f"Loaded state: side={state.side} last_signal_key={state.last_signal_key} "
-          f"last_closed_side={state.last_closed_side}")
-    print(f"MACD crossover guard: macd_bull_prev={state.macd_bull_prev} "
-          f"candles_long={state.macd_cross_candles_long} "
-          f"candles_short={state.macd_cross_candles_short} "
-          f"wait_candles={macd_crossover_wait_candles}")
+    print(f"Loaded state: side={state.side} tp_stage={state.tp_stage} "
+          f"orig_qty={state.orig_qty} current_qty={state.current_qty}")
+    print(f"MACD guard: macd_bull_prev={state.macd_bull_prev} "
+          f"L={state.macd_cross_candles_long} S={state.macd_cross_candles_short}")
 
+    # Reconcile: сверяем состояние с биржей
     if snapshot["side"] is None and state.side is not None:
-        print(f"Reconcile: позиции нет на бирже, сбрасываю side={state.side}")
+        print(f"Reconcile: позиции нет на бирже, сбрасываю")
         state.side = None
+        state.entry_price = 0.0
+        state.orig_qty = 0.0
+        state.current_qty = 0.0
+        state.tp_stage = 0
         save_state(state)
-    elif snapshot["side"] is not None and state.side != snapshot["side"]:
-        print(f"Reconcile: на бирже {snapshot['side']}, в состоянии {state.side} -> синхронизирую")
-        state.side = snapshot["side"]
-        save_state(state)
+    elif snapshot["side"] is not None:
+        if state.side != snapshot["side"]:
+            print(f"Reconcile: биржа={snapshot['side']}, state={state.side} → синхронизирую")
+            state.side = snapshot["side"]
+            state.entry_price = snapshot["entry"]
+            state.current_qty = snapshot["amount"]
+            # Если orig_qty меньше текущего (после рестарта), восстанавливаем
+            if state.orig_qty < state.current_qty:
+                state.orig_qty = state.current_qty
+                state.tp_stage = 0
+            save_state(state)
+        elif state.side is not None:
+            # Обновляем entry (мог измениться после частичного закрытия)
+            if snapshot["entry"] > 0:
+                state.entry_price = snapshot["entry"]
+            state.current_qty = snapshot["amount"]
 
     while True:
         try:
@@ -647,14 +648,13 @@ def main_loop():
                 st_lookback, st_multiplier,
             )
             st_green = supertrend_is_green(df_4h)
-
             df_4h = add_macd(df_4h)
             macd_bull = macd_is_bullish(df_4h)
 
-            # ── ОБНОВЛЕНИЕ ЗАЩИТЫ ПО КРОССОВЕРУ MACD 4H ──
+            # ── MACD crossover guard ──
             state = update_macd_crossover_state(state, df_4h)
 
-            # ── Композитный сигнал (по закрытым свечам) ──
+            # ── Композитный сигнал ──
             long_signal = ema_up and st_green and macd_bull
             short_signal = (not ema_up) and (not st_green) and (not macd_bull)
 
@@ -665,117 +665,179 @@ def main_loop():
             snapshot = get_position_snapshot()
             exch_side = snapshot["side"]
             exch_amount = snapshot["amount"]
-            pnl = snapshot["pnl"]              # ROE%
-            pnl_price = snapshot["pnl_price"]  # % движения цены (справочно)
+            pnl = snapshot["pnl"]
+            pnl_price = snapshot["pnl_price"]
 
-            # Reconcile на каждой итерации
-            if exch_side is None:
-                if state.side is not None:
-                    state.side = None
-                    save_state(state)
-            elif state.side != exch_side:
-                print(f"Reconcile: exchange={exch_side}, state={state.side}")
-                state.side = exch_side
+            # Reconcile каждый цикл
+            if exch_side is None and state.side is not None:
+                print("Reconcile: позиция исчезла с биржи")
+                state.side = None
+                state.entry_price = 0.0
+                state.orig_qty = 0.0
+                state.current_qty = 0.0
+                state.tp_stage = 0
                 save_state(state)
 
-            # ═══════════════ STOP LOSS (по ROE) ═══════════════
-            if exch_side is not None and pnl <= stop_loss_pct:
-                print(f"{datetime.now()} - STOP LOSS  ROE={pnl:.2f}%  "
-                      f"price={pnl_price:.2f}%")
-                try:
-                    order_side = "SELL" if exch_side == "LONG" else "BUY"
-                    place_market_order(order_side, exch_amount, reduce_only=True)
-                    side_before_close = exch_side
-                    state.side = None
-                    state.last_closed_side = side_before_close
-                    save_state(state)
-                    print(f"  → Anti-reentry: блокирую {side_before_close} "
-                          f"до противоположного сигнала")
-                    send_telegram_alert(df_1h, df_4h,
-                                        event=f"STOP LOSS ({pnl:.2f}% ROE)",
-                                        state=state,
-                                        pnl_roe=pnl, pnl_price=pnl_price)
-                except Exception as e:
-                    print(f"SL order error: {e}")
-                time.sleep(5)
-                continue
+            # ══════════════════════════════════════════════════
+            # УПРАВЛЕНИЕ ПОЗИЦИЕЙ (TP/SL частичные + трейлинг)
+            # ══════════════════════════════════════════════════
+            if exch_side is not None and state.side == exch_side:
+                effective_sl = get_effective_sl(state.tp_stage)
 
-            # ═══════════════ TAKE PROFIT (по ROE) ═══════════════
-            if exch_side is not None and pnl >= take_profit_pct:
-                print(f"{datetime.now()} - TAKE PROFIT  ROE={pnl:.2f}%  "
-                      f"price={pnl_price:.2f}%")
-                try:
-                    order_side = "SELL" if exch_side == "LONG" else "BUY"
-                    place_market_order(order_side, exch_amount, reduce_only=True)
-                    side_before_close = exch_side
-                    state.side = None
-                    state.last_closed_side = side_before_close
-                    save_state(state)
-                    print(f"  → Anti-reentry: блокирую {side_before_close} "
-                          f"до противоположного сигнала")
-                    send_telegram_alert(df_1h, df_4h,
-                                        event=f"TAKE PROFIT ({pnl:.2f}% ROE)",
-                                        state=state,
-                                        pnl_roe=pnl, pnl_price=pnl_price)
-                except Exception as e:
-                    print(f"TP order error: {e}")
-                time.sleep(5)
-                continue
+                # ── Проверка частичных TP ──
+                tp_hit = False
+                tp_label = ""
+                tp_close_qty = 0.0
 
-            # ═══════════════ НОВЫЙ СИГНАЛ ═══════════════
-            if signal_side is not None and signal_key != state.last_signal_key:
+                if state.tp_stage == 0 and pnl >= tp1_roe:
+                    tp_hit = True
+                    tp_label = "TP1"
+                    tp_close_qty = state.orig_qty * tp1_portion
+                elif state.tp_stage == 1 and pnl >= tp2_roe:
+                    tp_hit = True
+                    tp_label = "TP2"
+                    tp_close_qty = state.orig_qty * tp2_portion_of_original
+                elif state.tp_stage == 2 and pnl >= tp3_roe:
+                    tp_hit = True
+                    tp_label = "TP3"
+                    tp_close_qty = state.current_qty  # весь остаток
+
+                if tp_hit and tp_close_qty > 0:
+                    # Не закрываем больше, чем есть
+                    tp_close_qty = min(tp_close_qty, state.current_qty)
+                    if tp_close_qty <= 0:
+                        tp_hit = False
+
+                if tp_hit:
+                    print(f"{datetime.now()} - {tp_label}  ROE={pnl:.2f}%  "
+                          f"close {tp_close_qty:.4f} / {state.current_qty:.4f}")
+                    try:
+                        order_side = "SELL" if exch_side == "LONG" else "BUY"
+                        place_market_order(order_side, tp_close_qty, reduce_only=True)
+                        time.sleep(0.5)
+
+                        # Обновляем состояние
+                        remaining = state.current_qty - tp_close_qty
+                        if remaining < _min_qty:
+                            # Остаток меньше минимального → закрываем всё
+                            print(f"  → Remainder {remaining:.4f} < minQty={_min_qty}, closing all")
+                            remaining = 0.0
+                            state.current_qty = 0.0
+                            state.side = None
+                            state.tp_stage = 0
+                            state.orig_qty = 0.0
+                            state.entry_price = 0.0
+                        else:
+                            state.current_qty = remaining
+                            state.tp_stage += 1
+
+                        save_state(state)
+                        send_telegram_alert(df_1h, df_4h,
+                                            event=f"{tp_label} ({pnl:.2f}% ROE)",
+                                            state=state, pnl_roe=pnl)
+                    except Exception as e:
+                        print(f"{tp_label} order error: {e}")
+                    time.sleep(5)
+                    continue
+
+                # ── Проверка SL (с трейлингом) ──
+                if pnl <= effective_sl:
+                    print(f"{datetime.now()} - STOP LOSS  ROE={pnl:.2f}%  "
+                          f"(threshold={effective_sl:+.1f}%)  price={pnl_price:.2f}%")
+                    try:
+                        order_side = "SELL" if exch_side == "LONG" else "BUY"
+                        place_market_order(order_side, exch_amount, reduce_only=True)
+                        sl_side = exch_side
+                        state.side = None
+                        state.entry_price = 0.0
+                        state.orig_qty = 0.0
+                        state.current_qty = 0.0
+                        state.tp_stage = 0
+                        state.last_closed_side = sl_side
+                        save_state(state)
+                        send_telegram_alert(df_1h, df_4h,
+                                            event=f"SL ({pnl:.2f}% ROE, "
+                                                  f"threshold={effective_sl:+.1f}%)",
+                                            state=state, pnl_roe=pnl)
+                    except Exception as e:
+                        print(f"SL order error: {e}")
+                    time.sleep(5)
+                    continue
+
+                # ── Реверс (противоположный сигнал) ──
+                reverse_signal = ((exch_side == "LONG" and short_signal) or
+                                  (exch_side == "SHORT" and long_signal))
+                if reverse_signal:
+                    print(f"{datetime.now()} - REVERSE signal, closing {exch_side}")
+                    try:
+                        order_side = "SELL" if exch_side == "LONG" else "BUY"
+                        place_market_order(order_side, exch_amount, reduce_only=True)
+                        state.side = None
+                        state.entry_price = 0.0
+                        state.orig_qty = 0.0
+                        state.current_qty = 0.0
+                        state.tp_stage = 0
+                        state.last_closed_side = None  # реверс сбрасывает антиреинтри
+                        save_state(state)
+                        send_telegram_alert(df_1h, df_4h,
+                                            event=f"REVERSE close ({pnl:.2f}% ROE)",
+                                            state=state, pnl_roe=pnl)
+                        time.sleep(1)
+                        # fall-through — откроем новую позицию ниже
+                    except Exception as e:
+                        print(f"Reverse close error: {e}")
+                        time.sleep(5)
+                        continue
+
+            # ══════════════════════════════════════════════════
+            # ВХОД В НОВУЮ ПОЗИЦИЮ
+            # ══════════════════════════════════════════════════
+            exch_side = get_position_snapshot()["side"]  # свежий снапшот
+
+            if exch_side is None and signal_side is not None \
+                    and signal_key != state.last_signal_key:
                 state.last_signal_key = signal_key
                 save_state(state)
                 print(f"NEW SIGNAL: {signal_key}")
 
-                if exch_side == signal_side:
-                    print(f"  → Сигнал {signal_key} пропущен: позиция {signal_side} уже открыта")
-                elif state.last_closed_side == signal_side:
-                    print(f"  → Сигнал {signal_key} заблокирован антиреинтри "
-                          f"(последним закрыт {state.last_closed_side})")
+                if state.last_closed_side == signal_side:
+                    print(f"  → Заблокирован антиреинтри "
+                          f"(last_closed={state.last_closed_side})")
                 elif not macd_entry_allowed(state, signal_side):
-                    print(f"  → Сигнал {signal_key} заблокирован защитой MACD кроссовера "
-                          f"(нужно ≥ {macd_crossover_wait_candles} свечей после кроссовера)")
+                    print(f"  → Заблокирован MACD guard")
                 else:
-                    # Закрыть противоположную позицию, если есть
-                    if exch_side is not None:
-                        try:
-                            order_side = "SELL" if exch_side == "LONG" else "BUY"
-                            place_market_order(order_side, exch_amount, reduce_only=True)
-                            state.side = None
-                            save_state(state)
-                            time.sleep(1)
-                            snap2 = get_position_snapshot()
-                            if snap2["side"] is not None:
-                                print("  → Старая позиция не закрыта, пропускаю вход")
-                                time.sleep(5)
-                                continue
-                        except Exception as e:
-                            print(f"Reverse close error: {e}")
-                            time.sleep(5)
-                            continue
-
-                    # Открыть новую позицию
                     try:
+                        mark_price = snapshot["mark"]
+                        if mark_price <= 0:
+                            mark_price = df_1h["close"].iloc[-1]
+
+                        # Вычисляем количество контрактов
+                        qty = POSITION_USDT / mark_price
                         entry_side = "BUY" if signal_side == "LONG" else "SELL"
                         order = place_market_order(entry_side, qty)
                         executed = _executed_qty(order, qty)
                         print(f"{datetime.now()} - {signal_side} ENTRY: {executed}")
-                        print(f"  ✅ MACD guard: candles={state.macd_cross_candles_long if signal_side == 'LONG' else state.macd_cross_candles_short} "
-                              f"(need ≥ {macd_crossover_wait_candles})")
+
                         state.side = signal_side
+                        state.entry_price = mark_price
+                        state.orig_qty = executed
+                        state.current_qty = executed
+                        state.tp_stage = 0
                         state.last_closed_side = None
                         save_state(state)
                         send_telegram_alert(df_1h, df_4h,
-                                            event=f"{signal_side} ENTRY",
-                                            state=state,
-                                            pnl_roe=pnl, pnl_price=pnl_price)
+                                            event=f"{signal_side} ENTRY "
+                                                  f"({executed:.4f} @ {mark_price:.5f})",
+                                            state=state, pnl_roe=0.0)
                     except Exception as e:
                         print(f"Entry error: {e}")
                         state.side = None
                         save_state(state)
 
-            # ═══════════════ ЛОГИРОВАНИЕ ═══════════════
+            # ══════════════════════════════════════════════════
+            # ЛОГИРОВАНИЕ
+            # ══════════════════════════════════════════════════
+            effective_sl_str = f"{get_effective_sl(state.tp_stage):+.1f}%" if state.side else "N/A"
             print(f"\n{datetime.now()}")
             print(f"Symbol: {symbol}")
             print(f"Exchange: {exch_side} {exch_amount:.4f} | "
@@ -783,11 +845,13 @@ def main_loop():
                   f"unrealized={snapshot['unrealized']:.4f} USDT | "
                   f"lev={snapshot['leverage']:.0f}x | "
                   f"entry={snapshot['entry']:.5f} mark={snapshot['mark']:.5f}")
-            print(f"State: side={state.side} last_signal_key={state.last_signal_key} "
-                  f"anti-reentry={state.last_closed_side}")
-            print(f"MACD guard: bull_prev={state.macd_bull_prev} "
-                  f"candles_LONG={state.macd_cross_candles_long}/{macd_crossover_wait_candles} "
-                  f"candles_SHORT={state.macd_cross_candles_short}/{macd_crossover_wait_candles}")
+            print(f"State: side={state.side} tp_stage={state.tp_stage} "
+                  f"orig_qty={state.orig_qty:.4f} cur_qty={state.current_qty:.4f} "
+                  f"effective_sl={effective_sl_str}")
+            print(f"Anti-reentry: {state.last_closed_side}")
+            print(f"MACD guard: bull={state.macd_bull_prev} "
+                  f"L={state.macd_cross_candles_long}/{macd_crossover_wait_candles} "
+                  f"S={state.macd_cross_candles_short}/{macd_crossover_wait_candles}")
             print(f"1H Close: {df_1h['close'].iloc[-1]:.5f} | "
                   f"EMA{ema_fast}: {df_1h['ema_fast'].iloc[-1]:.5f} | "
                   f"EMA{ema_slow}: {df_1h['ema_slow'].iloc[-1]:.5f} | "
@@ -797,7 +861,6 @@ def main_loop():
                   f"MACD: {df_4h['macd_line'].iloc[-1]:.5f} / "
                   f"{df_4h['macd_signal'].iloc[-1]:.5f} | MACD bull: {macd_bull}")
             print(f"Composite: LONG={long_signal} SHORT={short_signal}")
-            print(f"Signal key: {signal_key}")
 
             time.sleep(5)
 
@@ -806,17 +869,21 @@ def main_loop():
             break
         except Exception as e:
             print(f"Main loop error: {e}")
+            import traceback
+            traceback.print_exc()
             time.sleep(5)
 
 
 if __name__ == "__main__":
     try:
         print("=" * 60)
-        print("  STRATEGY v2 (Binance) — ROE-based TP/SL")
-        print(f"  TP=+{take_profit_pct}% ROE  |  SL={stop_loss_pct}% ROE")
+        print("  ATOM BOT v3 — Partial TP + Trailing SL")
+        print(f"  TP1=+{tp1_roe}%(60%) | TP2=+{tp2_roe}%(30%) | TP3=+{tp3_roe}%(10%)")
+        print(f"  SL: {initial_sl_roe}% → BE(0%) → +{tp1_roe}%")
         print(f"  EMA {ema_fast}/{ema_slow}  |  ST ({st_lookback},{st_multiplier})")
         print(f"  MACD ({macd_fast},{macd_slow},{macd_signal})")
-        print(f"  MACD guard: {macd_crossover_wait_candles} candles after crossover")
+        print(f"  MACD guard: {macd_crossover_wait_candles} candles")
+        print(f"  Position size: {POSITION_USDT} USDT notional")
         print("=" * 60)
         print("Testing connection...")
         client.futures_account()

@@ -73,7 +73,7 @@ macd_signal = 9
 
 # ========== TP/SL (% PnL от notional) ==========
 take_profit_pct = 5.0
-stop_loss_pct = -30.0
+stop_loss_pct = -12.0
 
 # ========== State ==========
 position = None
